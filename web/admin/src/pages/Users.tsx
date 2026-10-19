@@ -150,6 +150,7 @@ function UserEditor({ user, folders, onChanged }: { user: User; folders: MediaFo
   const [height, setHeight] = useState(p.MaxVideoHeight ?? 0);
   const [sizeGB, setSizeGB] = useState(p.MaxFileSizeGB ?? 0);
   const [monthGB, setMonthGB] = useState(p.MonthlyDataGB ?? 0);
+  const [streams, setStreams] = useState(p.MaxStreams ?? 0);
   const [pw, setPw] = useState("");
   const act = useAction();
 
@@ -169,6 +170,7 @@ function UserEditor({ user, folders, onChanged }: { user: User; folders: MediaFo
           MaxVideoHeight: height,
           MaxFileSizeGB: sizeGB,
           MonthlyDataGB: monthGB,
+          MaxStreams: streams,
         }),
       onChanged,
     );
@@ -214,6 +216,10 @@ function UserEditor({ user, folders, onChanged }: { user: User; folders: MediaFo
         <label className="field" title="Data this user may stream or download per calendar month (in the server's time zone), in GB; 1024 GB is 1 TB. Once used up, new plays are refused until the month turns; a play already going finishes. 0: no limit.">
           <span>Monthly data (GB)</span>
           <input type="number" min={0} step={1} value={monthGB} onChange={(e) => setMonthGB(Math.max(0, Math.floor(Number(e.target.value) || 0)))} />
+        </label>
+        <label className="field" title="Devices this user may play on at once. A play past it is refused; plays already going continue. A player that quits without reporting frees its stream after 5 minutes. 0: no limit.">
+          <span>Streams at once</span>
+          <input type="number" min={0} step={1} value={streams} onChange={(e) => setStreams(Math.max(0, Math.floor(Number(e.target.value) || 0)))} />
         </label>
         <div className="field">
           <span>Hide unrated</span>

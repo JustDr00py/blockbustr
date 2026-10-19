@@ -172,6 +172,9 @@ type userPolicy struct {
 	// no cap. Once used up, plays and downloads are refused until the
 	// month turns; a play already going finishes.
 	MonthlyDataGB *int32 `json:",omitempty"`
+	// MaxStreams caps how many of the user's devices may play at once;
+	// 0 or absent: no cap. A play past it is refused, not the ones going.
+	MaxStreams *int32 `json:",omitempty"`
 }
 
 // userDTO is Jellyfin's UserDto with blockbustr's policy fields.

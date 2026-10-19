@@ -186,6 +186,9 @@ func (a *api) updatePolicy(w http.ResponseWriter, r *http.Request, s auth.Sessio
 	if pol.MonthlyDataGB != nil && *pol.MonthlyDataGB <= 0 {
 		pol.MonthlyDataGB = nil
 	}
+	if pol.MaxStreams != nil && *pol.MaxStreams <= 0 {
+		pol.MaxStreams = nil
+	}
 	// The database owns the two flags; the rest is stored as sent (only the
 	// keys the body set, in Jellyfin's casing).
 	pol.IsAdministrator, pol.IsDisabled = nil, nil

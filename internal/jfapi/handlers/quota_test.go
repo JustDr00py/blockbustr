@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/sysadmin/blockbustr/internal/cache"
 	"github.com/sysadmin/blockbustr/internal/resolve"
 	"github.com/sysadmin/blockbustr/internal/store/pg/db"
 	"github.com/sysadmin/blockbustr/internal/stremio"
@@ -122,5 +123,88 @@ func TestMonthlyDataQuota(t *testing.T) {
 	}
 	if rec := call(t, sf.h, "GET", "/blockbustr/usage", guest, ""); rec.Code != 403 {
 		t.Errorf("usage as a non-admin: %d", rec.Code)
+	}
+}
+
+// A user's MaxStreams caps their devices playing at once: past it,
+// PlaybackInfo on another device answers RateLimitExceeded, while the
+// playing device may start its next play. A stop, or a play gone quiet
+// for streamStale, frees the stream.
+func TestMaxStreams(t *testing.T) {
+	fs := &fakeStreams{offers: map[string][]stremio.Offer{"movie/tt0133093": {
+		{Addon: "A", Stream: stremio.Stream{Name: "1080p", URL: "https://cdn.example/f.mkv"}},
+	}}}
+	var c *cache.Cache
+	sf := newSyncFixture(t, func(d *Deps) {
+		d.Streams = fs
+		d.Resolver = &resolve.Resolver{Cache: d.Cache, Log: testutil.Discard()}
+		c = d.Cache
+	})
+	sf.syncAll(t)
+	matrix := sf.children(t, sf.views(t)["Popular Movies"].Id)[0]
+	admin := `MediaBrowser Token="` + captureToken + `"`
+	rec := call(t, sf.h, "POST", "/Users/New", admin, `{"Name":"guest","Password":"pw"}`)
+	var g struct{ Id string }
+	if json.Unmarshal(rec.Body.Bytes(), &g) != nil || g.Id == "" {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, sf.h, "POST", "/Users/"+g.Id+"/Policy", admin, `{"MaxStreams":1,"EnableMediaPlayback":true}`); rec.Code != 204 {
+		t.Fatalf("policy: %d %s", rec.Code, rec.Body)
+	}
+	tv := userClient(t, sf, "guest", "pw")
+	dev := `MediaBrowser Client="C", DeviceId="phone", Device="P", Version="1"`
+	rec = call(t, sf.h, "POST", "/Users/AuthenticateByName", dev, `{"Username":"guest","Pw":"pw"}`)
+	var login struct{ AccessToken string }
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &login) != nil {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body)
+	}
+	phone := dev + `, Token="` + login.AccessToken + `"`
+	refused := func(auth string) bool {
+		t.Helper()
+		rec := call(t, sf.h, "POST", "/Items/"+matrix.Id+"/PlaybackInfo", auth, `{}`)
+		var pb struct{ ErrorCode string }
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &pb) != nil {
+			t.Fatalf("PlaybackInfo: %d %s", rec.Code, rec.Body)
+		}
+		return pb.ErrorCode == "RateLimitExceeded"
+	}
+	report := func(auth, path string) {
+		t.Helper()
+		if rec := call(t, sf.h, "POST", path, auth, `{"ItemId":"`+matrix.Id+`","PositionTicks":0}`); rec.Code != 204 {
+			t.Fatalf("%s: %d", path, rec.Code)
+		}
+	}
+
+	if refused(tv) || refused(phone) {
+		t.Fatal("refused with nothing playing")
+	}
+	report(tv, "/Sessions/Playing")
+	if !refused(phone) {
+		t.Error("phone played past MaxStreams")
+	}
+	if refused(tv) {
+		t.Error("the playing device was refused its next play")
+	}
+	if refused(admin) {
+		t.Error("admin without MaxStreams refused")
+	}
+	report(tv, "/Sessions/Playing/Stopped")
+	if refused(phone) {
+		t.Error("refused after the play stopped")
+	}
+
+	// A play gone quiet stops counting.
+	report(tv, "/Sessions/Playing")
+	ctx := context.Background()
+	var cs clientSession
+	if ok, err := c.GetJSON(ctx, cache.SessionKey("guest-dev"), &cs); err != nil || !ok {
+		t.Fatalf("tv session: %v %v", ok, err)
+	}
+	cs.LastPlaybackCheckIn = time.Now().Add(-streamStale)
+	if err := c.SetJSON(ctx, cache.SessionKey("guest-dev"), cs, cache.SessionTTL); err != nil {
+		t.Fatal(err)
+	}
+	if refused(phone) {
+		t.Error("a stale play still counted")
 	}
 }

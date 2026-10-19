@@ -50,7 +50,8 @@ type Session struct {
 	// or have video transcoded. MaxHeight and MaxSize (MaxVideoHeight and
 	// MaxFileSizeGB, blockbustr's own) cap the addon versions they're
 	// offered; 0: none. MonthlyQuota (MonthlyDataGB) caps the bytes
-	// proxied for them per calendar month; 0: none.
+	// proxied for them per calendar month, MaxStreams the devices playing
+	// at once; 0: none.
 	Access       pg.Access `json:",omitempty"`
 	NoPlayback   bool      `json:",omitempty"`
 	NoDownload   bool      `json:",omitempty"`
@@ -58,6 +59,7 @@ type Session struct {
 	MaxHeight    int       `json:",omitempty"`
 	MaxSize      int64     `json:",omitempty"` // bytes
 	MonthlyQuota int64     `json:",omitempty"` // bytes
+	MaxStreams   int       `json:",omitempty"`
 }
 
 // policySession fills s's policy fields from a stored users.policy.
@@ -65,7 +67,7 @@ func policySession(s Session, policy []byte) Session {
 	s.Access = pg.AccessFromPolicy(policy)
 	var p struct {
 		EnableMediaPlayback, EnableContentDownloading, EnableVideoPlaybackTranscoding *bool
-		MaxVideoHeight, MaxFileSizeGB, MonthlyDataGB                                  int
+		MaxVideoHeight, MaxFileSizeGB, MonthlyDataGB, MaxStreams                      int
 	}
 	if json.Unmarshal(policy, &p) == nil {
 		s.NoPlayback = p.EnableMediaPlayback != nil && !*p.EnableMediaPlayback
@@ -74,6 +76,7 @@ func policySession(s Session, policy []byte) Session {
 		s.MaxHeight = max(p.MaxVideoHeight, 0)
 		s.MaxSize = int64(max(p.MaxFileSizeGB, 0)) << 30
 		s.MonthlyQuota = int64(max(p.MonthlyDataGB, 0)) << 30
+		s.MaxStreams = max(p.MaxStreams, 0)
 	}
 	return s
 }

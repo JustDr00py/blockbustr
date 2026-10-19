@@ -30,6 +30,9 @@ import (
 const (
 	activityThrottle = 30 * time.Second // Redis writes per device for plain activity
 	progressSave     = 30 * time.Second // user_data writes per play while it runs
+	// streamStale is how long a play counts against MaxStreams without a
+	// report: a player that quit without saying so frees its stream then.
+	streamStale = 5 * time.Minute
 )
 
 // Jellyfin's resume rules (server defaults).
@@ -144,6 +147,34 @@ func (a *api) updateSession(r *http.Request, s auth.Session, change func(*client
 	if err := a.saveSession(r.Context(), cs); err != nil {
 		a.Log.WarnContext(r.Context(), "session update failed", "device", s.DeviceID, "err", err)
 	}
+}
+
+// overStreams says whether s's user already plays on MaxStreams other
+// devices (policy MaxStreams): a play counts from its start report until it
+// stops or goes streamStale without a report. The asking device's own play
+// doesn't count, as its next one replaces it.
+func (a *api) overStreams(ctx context.Context, s auth.Session) (bool, error) {
+	if s.MaxStreams <= 0 || a.Cache == nil {
+		return false, nil
+	}
+	devices, err := a.Cache.SetMembers(ctx, cache.SessionsKey)
+	if err != nil {
+		return false, err
+	}
+	playing := 0
+	for _, dev := range devices {
+		if dev == s.DeviceID {
+			continue
+		}
+		var cs clientSession
+		if ok, err := a.Cache.GetJSON(ctx, cache.SessionKey(dev), &cs); err != nil || !ok {
+			continue
+		}
+		if cs.UserID == s.UserID && cs.NowPlaying != nil && time.Since(cs.LastPlaybackCheckIn) < streamStale {
+			playing++
+		}
+	}
+	return playing >= s.MaxStreams, nil
 }
 
 func (a *api) registerSessions(rt *jfapi.Router) {

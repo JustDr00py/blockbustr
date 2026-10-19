@@ -157,12 +157,17 @@ func (a *api) playbackInfo(w http.ResponseWriter, r *http.Request, s auth.Sessio
 		errorText(w, http.StatusForbidden)
 		return
 	}
-	// Jellyfin's own answer for a user out of allowance: clients show it
-	// as a playback error.
-	if over, err := a.overQuota(r.Context(), s); err != nil {
+	// Jellyfin's own answer for a user out of allowance (data or streams):
+	// clients show it as a playback error.
+	over, err := a.overQuota(r.Context(), s)
+	if err == nil && !over {
+		over, err = a.overStreams(r.Context(), s)
+	}
+	if err != nil {
 		a.internalError(w, r, err)
 		return
-	} else if over {
+	}
+	if over {
 		code := dto.RateLimitExceeded
 		jfapi.WriteJSON(w, r, http.StatusOK, dto.PlaybackInfoResponse{MediaSources: &[]dto.MediaSourceInfo{}, ErrorCode: &code})
 		return

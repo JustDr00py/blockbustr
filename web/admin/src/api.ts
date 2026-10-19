@@ -97,6 +97,8 @@ export interface UserPolicy {
   MaxFileSizeGB?: number;
   /** blockbustr's own: data proxied per calendar month, in GB (2^30 bytes). */
   MonthlyDataGB?: number;
+  /** blockbustr's own: devices that may play at once. */
+  MaxStreams?: number;
 }
 
 export interface User {
