@@ -248,7 +248,7 @@ type Link struct {
 var debridHosts = []string{
 	"real-debrid.com", "rdeb.io", "rdb.so", "torbox.app", "tb-cdn.st", "tb-cdn.io",
 	"alldebrid.com", "alldebrid.fr", "debrid.it", "premiumize.me", "debrid-link.com", "debrid-link.fr",
-	"offcloud.com", "easydebrid.com",
+	"offcloud.com", "energycdn.com", "easydebrid.com",
 }
 
 // IsPrivate reports whether l must stay on the server: resolved through a

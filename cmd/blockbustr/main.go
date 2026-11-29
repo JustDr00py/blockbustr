@@ -36,6 +36,7 @@ import (
 	"github.com/sysadmin/blockbustr/internal/metadata/tmdb"
 	"github.com/sysadmin/blockbustr/internal/metrics"
 	"github.com/sysadmin/blockbustr/internal/provider"
+	"github.com/sysadmin/blockbustr/internal/provider/offcloud"
 	"github.com/sysadmin/blockbustr/internal/provider/realdebrid"
 	"github.com/sysadmin/blockbustr/internal/provider/torbox"
 	"github.com/sysadmin/blockbustr/internal/redact"
@@ -456,6 +457,8 @@ func loadProviders(ctx context.Context, q *sqlcdb.Queries, cfg config.Config, lo
 			out[name] = realdebrid.New(string(apiKey), 0)
 		case provider.TorBox:
 			out[name] = torbox.New(string(apiKey), 0)
+		case provider.Offcloud:
+			out[name] = offcloud.New(string(apiKey), 0)
 		}
 		order = append(order, name)
 		log.Info("debrid account enabled", "provider", name)

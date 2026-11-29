@@ -61,7 +61,7 @@ func (a *api) listDebrid(w http.ResponseWriter, r *http.Request, _ auth.Session)
 	}
 	jfapi.WriteJSON(w, r, http.StatusOK, map[string]any{
 		"Accounts":  accounts,
-		"Providers": []provider.Name{provider.RealDebrid, provider.TorBox},
+		"Providers": []provider.Name{provider.RealDebrid, provider.TorBox, provider.Offcloud},
 		"CanStore":  a.Debrid.CanStore(),
 	})
 }

@@ -22,12 +22,13 @@ type Name string
 const (
 	RealDebrid Name = "realdebrid"
 	TorBox     Name = "torbox"
+	Offcloud   Name = "offcloud"
 )
 
 // ParseName converts a string into a Name, erroring on unknown values.
 func ParseName(s string) (Name, error) {
 	switch Name(s) {
-	case RealDebrid, TorBox:
+	case RealDebrid, TorBox, Offcloud:
 		return Name(s), nil
 	}
 	return "", fmt.Errorf("unknown provider %q", s)
@@ -165,7 +166,10 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 		case resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500:
 			return resp, nil
 		default:
-			lastErr = fmt.Errorf("%s %s: HTTP %d%s", req.Method, req.URL.Redacted(), resp.StatusCode, bodySnippet(resp))
+			// The query is dropped: Offcloud (key=) and TorBox (token=) put keys there.
+			u := *req.URL
+			u.RawQuery = ""
+			lastErr = fmt.Errorf("%s %s: HTTP %d%s", req.Method, u.Redacted(), resp.StatusCode, bodySnippet(resp))
 			if resp.StatusCode >= 500 && ctx.Value(noServerRetryKey{}) != nil {
 				return nil, lastErr
 			}

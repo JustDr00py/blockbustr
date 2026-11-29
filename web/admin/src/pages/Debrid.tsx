@@ -3,7 +3,7 @@ import { api, type DebridAccount, type DebridListing, type DebridStatus } from "
 import { ErrorNote, PageHeader, Toggle, useAction, useLoad } from "../ui";
 
 const load = () => api<DebridListing>("GET", "/blockbustr/debrid");
-const names: Record<string, string> = { realdebrid: "Real-Debrid", torbox: "TorBox" };
+const names: Record<string, string> = { realdebrid: "Real-Debrid", torbox: "TorBox", offcloud: "Offcloud" };
 
 export default function Debrid() {
   const { data, error, reload } = useLoad(load);
