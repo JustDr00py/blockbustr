@@ -1,6 +1,7 @@
 # blockbustr dev/prod stack (TASKS P1.2): blockbustr + PostgreSQL + Redis.
 #   cd deploy && docker compose up -d --build
 #   (rootless podman: podman-compose -f docker-compose.yml -f docker-compose.podman.yml up -d --build)
+#   Add --profile tunnel to also expose blockbustr through Cloudflare Tunnel.
 # Settings and secrets come from .env next to this file (copy .env.example);
 # compose reads it from the compose file's directory. The recon stack in
 # deploy/recon/ also wants port 8096; set BLOCKBUSTR_PORT to run both.
@@ -12,7 +13,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: localhost/blockbustr:dev
+    image: ghcr.io/justdr00py/blockbustr:latest
     # Or run the published release instead of building (then drop the build: block
     # above and use `docker compose pull && docker compose up -d`):
     # image: ghcr.io/justdr00py/blockbustr:latest
@@ -62,6 +63,26 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+
+  # Optional: reach blockbustr over Cloudflare Tunnel (no forwarded ports, no
+  # public IP needed). Opt-in via the "tunnel" profile:
+  #   docker compose --profile tunnel up -d
+  # In the Cloudflare Zero Trust dashboard, give the tunnel a public hostname
+  # whose service is http://blockbustr:8096 (the External URL in deploy/.env
+  # should be that https hostname), then paste its token into
+  # CLOUDFLARE_TUNNEL_TOKEN in .env. The token is read from the environment so
+  # it stays out of the command line.
+  cloudflared:
+    image: docker.io/cloudflare/cloudflared:latest
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    depends_on:
+      - blockbustr
+    environment:
+      # Empty by default so the non-tunnel stack still starts; cloudflared
+      # reports a clear "token not set" error if the profile runs without one.
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
 
   postgres:
     image: docker.io/library/postgres:17.11
