@@ -622,12 +622,20 @@ func (w *catalogWriter) artwork(ctx context.Context, item uuid.UUID, urls map[st
 // aired episodes. A series whose meta can't be fetched keeps the episodes
 // it had.
 func (w *catalogWriter) episodes(ctx context.Context, series []Meta, ids []uuid.UUID, sources []addonInfo) {
+	imdb := w.imdbByID(ctx, ids)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(metaWorkers)
 	for i, m := range series {
 		seriesID := ids[i]
+		// A catalog that lists a title by a TMDB id ("tmdb:series:1395") has
+		// no addon meta for that id; its stored IMDb id, learned by the
+		// metadata refresh, is what Cinemeta and most addons serve.
+		fetchID := m.ID
+		if id := imdb[seriesID]; id != "" {
+			fetchID = id
+		}
 		g.Go(func() error {
-			meta, err := w.fetchMeta(gctx, m.ID, sources)
+			meta, err := w.fetchMeta(gctx, fetchID, sources)
 			if err != nil {
 				w.mu.Lock()
 				w.metaFailed++
@@ -645,6 +653,24 @@ func (w *catalogWriter) episodes(ctx context.Context, series []Meta, ids []uuid.
 	if err := g.Wait(); err != nil {
 		w.s.Log.Warn("stremio episodes sync failed", "library", w.lib.Name, "err", err)
 	}
+}
+
+// imdbByID reads each title's stored IMDb id (learned by the metadata
+// refresh) so episodes can be fetched for catalogs that list titles by a
+// TMDB id rather than an IMDb one.
+func (w *catalogWriter) imdbByID(ctx context.Context, ids []uuid.UUID) map[uuid.UUID]string {
+	rows, err := w.q.GetItemsByIDs(ctx, ids)
+	if err != nil {
+		return nil
+	}
+	out := make(map[uuid.UUID]string, len(rows))
+	for _, it := range rows {
+		var p map[string]string
+		if json.Unmarshal(it.ProviderIds, &p) == nil && strings.HasPrefix(p["Imdb"], "tt") {
+			out[it.ID] = p["Imdb"]
+		}
+	}
+	return out
 }
 
 func (w *catalogWriter) fetchMeta(ctx context.Context, id string, sources []addonInfo) (Meta, error) {
