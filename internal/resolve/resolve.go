@@ -78,6 +78,11 @@ type Source struct {
 	InfoHash string // Torrent
 	FileIdx  int    // -1: unknown
 	FileName string // the file's name, when the addon gave it
+	// Via is the account an addon's debrid link was for (DebridMagnet):
+	// the torrent is found on or added to it first. Fallback is that link,
+	// followed when no such account is set up or it fails.
+	Via      provider.Name
+	Fallback string
 }
 
 // FromURL is a .strm target or a Stremio stream url.
@@ -120,7 +125,16 @@ func fromMagnet(u string) (Source, bool) {
 		src.FileIdx = n
 	}
 	src.FileName = q.Get("bb.name")
+	src.Via, src.Fallback = provider.Name(q.Get("bb.via")), q.Get("bb.url")
 	return src, true
+}
+
+// DebridMagnet is the target of an addon's debrid link to a torrent file
+// (Torrentio configured with a key): played through blockbustr's own
+// account for via, so the addon isn't asked again at play time, and by
+// following link when blockbustr has no such account or it fails.
+func DebridMagnet(infoHash string, fileIdx int, fileName string, via provider.Name, link string) string {
+	return Magnet(infoHash, fileIdx, fileName) + "&bb.via=" + url.QueryEscape(string(via)) + "&bb.url=" + url.QueryEscape(link)
 }
 
 // ErrNotResolvable is returned for sources this build can't play yet (an
@@ -382,7 +396,20 @@ func (r *Resolver) resolve(ctx context.Context, src Source) (Link, time.Duration
 	case Debrid:
 		return r.debrid(ctx, src)
 	case Torrent:
-		return r.torrent(ctx, src)
+		if src.Fallback == "" {
+			return r.torrent(ctx, src)
+		}
+		if src.Via == "" || r.account(src.Via) == nil {
+			return r.resolve(ctx, Source{Kind: URL, URL: src.Fallback})
+		}
+		l, ttl, err := r.torrent(ctx, src)
+		// Still downloading on the very account the addon's link is for:
+		// the link would only start the same download.
+		if err == nil || errors.Is(err, ErrDownloading) {
+			return l, ttl, err
+		}
+		r.warn(ctx, "debrid torrent not playable through the account; following the addon's link", "provider", src.Via, "err", err)
+		return r.resolve(ctx, Source{Kind: URL, URL: src.Fallback})
 	}
 	if d, ok := jellybird(src.URL); ok && r.account(d.Provider) != nil {
 		l, ttl, err := r.debrid(ctx, d)

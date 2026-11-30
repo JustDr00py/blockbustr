@@ -2,6 +2,8 @@ package stremio
 
 import (
 	"encoding/json"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -222,6 +224,44 @@ func (s Stream) Details() string {
 		return s.Description
 	}
 	return s.Title
+}
+
+// Debrid services as addons mark them ("[RD+]", "[TB download]", Comet's
+// "[RD⚡]") and as Torrentio's resolve links name them
+// (/resolve/realdebrid/…), by blockbustr's provider names.
+var (
+	reServiceMarker = regexp.MustCompile(`\[(RD|TB|OC)(?:\+|⚡|\s*download)\]`)
+	reServicePath   = regexp.MustCompile(`/resolve/(realdebrid|torbox|offcloud)/`)
+	reInfoHash      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	serviceCodes    = map[string]string{"RD": "realdebrid", "TB": "torbox", "OC": "offcloud"}
+)
+
+// DebridTorrent reads the torrent behind an addon's debrid link (Torrentio,
+// Comet or MediaFusion configured with a key): its infoHash, from a path
+// segment of the URL, and the service the link is for (a blockbustr
+// provider name). ok is false when either is missing, or when the addon
+// doesn't name the file: in a season pack, the largest video would be the
+// wrong episode.
+func (s Stream) DebridTorrent() (hash, service string, ok bool) {
+	if s.URL == "" || s.InfoHash != "" || s.Hints.Filename == "" {
+		return "", "", false
+	}
+	u, err := url.Parse(s.URL)
+	if err != nil {
+		return "", "", false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if reInfoHash.MatchString(seg) {
+			hash = strings.ToLower(seg)
+			break
+		}
+	}
+	if m := reServicePath.FindStringSubmatch(u.Path); m != nil {
+		service = m[1]
+	} else if m := reServiceMarker.FindStringSubmatch(s.Name + "\n" + s.Details()); m != nil {
+		service = serviceCodes[m[1]]
+	}
+	return hash, service, hash != "" && service != ""
 }
 
 // Playable reports whether blockbustr can play s: a direct URL or a torrent

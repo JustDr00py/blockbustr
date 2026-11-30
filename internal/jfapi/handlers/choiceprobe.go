@@ -177,7 +177,10 @@ func (a *api) probeChoices(ctx context.Context, item uuid.UUID, choices []Stream
 	}
 	var ready []StreamChoice
 	for _, c := range choices {
-		if c.Ready && !strings.HasPrefix(c.Target, "magnet:") {
+		// A bare torrent isn't probed ahead: that would add it to an
+		// account. An addon's debrid link played through the account
+		// (resolve.DebridMagnet) is, as it was when its link was followed.
+		if c.Ready && (!strings.HasPrefix(c.Target, "magnet:") || resolve.FromURL(c.Target).Fallback != "") {
 			ready = append(ready, c)
 		}
 	}

@@ -1746,3 +1746,25 @@ func TestPlaybackInfoShortLabels(t *testing.T) {
 		}
 	}
 }
+
+// An addon's debrid link to a torrent file plays through blockbustr's own
+// account, the link kept as the fallback; its version keeps the link's id.
+func TestStreamChoiceDebridLink(t *testing.T) {
+	item := uuid.New()
+	link := "https://torrentio.strem.fun/resolve/realdebrid/KEY/0123456789abcdef0123456789abcdef01234567/null/1/Show.S01E02.mkv"
+	s := stremio.Stream{Name: "[RD+] Torrentio\n1080p", URL: link, Hints: stremio.StreamHints{Filename: "Show.S01E02.mkv"}}
+	c := streamChoice(item, stremio.Ranked{Offer: stremio.Offer{Stream: s}, Info: stremio.Parse(s)}, 0)
+	src := resolve.FromURL(c.Target)
+	if src.Kind != resolve.Torrent || src.InfoHash != "0123456789abcdef0123456789abcdef01234567" || src.FileName != "Show.S01E02.mkv" ||
+		src.Via != provider.RealDebrid || src.Fallback != link {
+		t.Errorf("target %q reads as %+v", c.Target, src)
+	}
+	if c.ID != uuid.NewSHA1(item, []byte("url:"+link)) {
+		t.Error("the version's id changed")
+	}
+	// Without a file name it stays the link.
+	s.Hints.Filename = ""
+	if c := streamChoice(item, stremio.Ranked{Offer: stremio.Offer{Stream: s}, Info: stremio.Parse(s)}, 0); c.Target != link {
+		t.Errorf("no file name: target %q", c.Target)
+	}
+}

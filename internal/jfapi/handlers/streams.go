@@ -20,6 +20,7 @@ import (
 	"github.com/sysadmin/blockbustr/internal/cache"
 	"github.com/sysadmin/blockbustr/internal/events"
 	"github.com/sysadmin/blockbustr/internal/media"
+	"github.com/sysadmin/blockbustr/internal/provider"
 	"github.com/sysadmin/blockbustr/internal/resolve"
 	"github.com/sysadmin/blockbustr/internal/store/pg/db"
 	"github.com/sysadmin/blockbustr/internal/stremio"
@@ -804,6 +805,15 @@ func streamChoice(item uuid.UUID, r stremio.Ranked, runtime time.Duration) Strea
 		}
 		target = resolve.Magnet(s.InfoHash, idx, s.Hints.Filename)
 		key = "bt:" + target
+	} else if hash, service, ok := s.DebridTorrent(); ok {
+		// An addon's debrid link: played through blockbustr's own account
+		// for that service, the link only a fallback. The id stays the
+		// link's, so versions keep their ids.
+		idx := -1
+		if s.FileIdx != nil {
+			idx = *s.FileIdx
+		}
+		target = resolve.DebridMagnet(hash, idx, s.Hints.Filename, provider.Name(service), s.URL)
 	}
 	return StreamChoice{
 		ID: uuid.NewSHA1(item, []byte(key)), Name: streamLabel(r, runtime), Target: target,

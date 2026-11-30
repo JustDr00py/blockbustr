@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -446,5 +447,32 @@ func TestRankSticky(t *testing.T) {
 	xUncached := ep("1080p", "GRPX", "aio|1080p|GRPX", false)
 	if g := first([]Offer{xUncached, y}, sticky); g != "GRPY" {
 		t.Errorf("uncached kept release: %s first, want the cached GRPY", g)
+	}
+}
+
+func TestDebridTorrent(t *testing.T) {
+	const h = "0123456789abcdef0123456789ABCDEF01234567"
+	file := StreamHints{Filename: "Show.S01E02.1080p.mkv"}
+	for _, tc := range []struct {
+		name          string
+		s             Stream
+		hash, service string
+	}{
+		{"torrentio path", Stream{Name: "[RD+] Torrentio\n1080p", URL: "https://torrentio.strem.fun/resolve/realdebrid/KEY/" + h + "/null/1/Show.mkv", Hints: file},
+			strings.ToLower(h), "realdebrid"},
+		{"torrentio uncached", Stream{Name: "[TB download] Torrentio\n1080p", URL: "https://torrentio.strem.fun/resolve/torbox/KEY/" + h + "/null/1/x", Hints: file},
+			strings.ToLower(h), "torbox"},
+		{"marker names the service", Stream{Name: "[OC⚡] Comet\n1080p", URL: "https://comet.example/playback/CFG/" + h + "/1/x", Hints: file},
+			strings.ToLower(h), "offcloud"},
+		{"no file name", Stream{Name: "[RD+] Torrentio", URL: "https://t/resolve/realdebrid/K/" + h + "/null/1/x"}, "", ""},
+		{"no service", Stream{Name: "Comet\n1080p", URL: "https://comet.example/playback/CFG/" + h + "/1/x", Hints: file}, "", ""},
+		{"service blockbustr lacks", Stream{Name: "[AD+] Torrentio", URL: "https://t/resolve/alldebrid/K/" + h + "/null/1/x", Hints: file}, "", ""},
+		{"no hash", Stream{Name: "[RD+] AIOStreams", URL: "https://aio.example/api/v1/debrid/eyJhIjoxfQ/x.mkv", Hints: file}, "", ""},
+		{"a torrent already", Stream{Name: "[RD+] Torrentio", InfoHash: h, Hints: file}, "", ""},
+	} {
+		hash, service, ok := tc.s.DebridTorrent()
+		if ok != (tc.hash != "") || hash != tc.hash && ok || service != tc.service && ok {
+			t.Errorf("%s: DebridTorrent = %q, %q, %v", tc.name, hash, service, ok)
+		}
 	}
 }

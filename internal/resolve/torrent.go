@@ -94,7 +94,9 @@ func (r *Resolver) torrent(ctx context.Context, src Source) (Link, time.Duration
 		if err != nil {
 			return Link{}, 0, fmt.Errorf("resolve: %w", err)
 		}
-		slices.SortStableFunc(known, func(a, b KnownTorrent) int { return cmp.Compare(r.rank(a.Provider), r.rank(b.Provider)) })
+		slices.SortStableFunc(known, func(a, b KnownTorrent) int {
+			return cmp.Compare(r.rankVia(a.Provider, src.Via), r.rankVia(b.Provider, src.Via))
+		})
 		for _, k := range known {
 			p := r.account(k.Provider)
 			if p == nil {
@@ -115,7 +117,7 @@ func (r *Resolver) torrent(ctx context.Context, src Source) (Link, time.Duration
 		// An account that refuses (a revoked key, a full queue, an outage)
 		// hands the torrent to the next one.
 		var errs []error
-		for _, p := range r.addOrder(ctx, src.InfoHash) {
+		for _, p := range r.addOrder(ctx, src.InfoHash, src.Via) {
 			id, _, err := p.AddMagnet(ctx, "magnet:?xt=urn:btih:"+src.InfoHash)
 			if err != nil {
 				r.record(ctx, p.Name(), UsageRefused)
@@ -215,13 +217,25 @@ func (r *Resolver) rank(n provider.Name) int {
 	return len(order)
 }
 
-// addOrder is the accounts to try adding a torrent to: the first (by
-// priority) that reports it cached, then the rest by priority.
-func (r *Resolver) addOrder(ctx context.Context, hash string) []provider.Provider {
+// rankVia is rank, with via (an addon's debrid link's account) first.
+func (r *Resolver) rankVia(n, via provider.Name) int {
+	if via != "" && n == via {
+		return -1
+	}
+	return r.rank(n)
+}
+
+// addOrder is the accounts to try adding a torrent to: via first when
+// set (the addon says what that account has), else the first (by
+// priority) that reports it cached; then the rest by priority.
+func (r *Resolver) addOrder(ctx context.Context, hash string, via provider.Name) []provider.Provider {
 	order := r.order()
 	first := -1
+	if via != "" {
+		first = slices.Index(order, via)
+	}
 	var uncached []provider.Name // answered that they don't have it
-	if len(order) > 1 {
+	if len(order) > 1 && first < 0 {
 		ictx, cancel := context.WithTimeout(ctx, instantBudget)
 		defer cancel()
 	find:

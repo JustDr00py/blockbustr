@@ -16,7 +16,8 @@ export default function Debrid() {
         <p className="error">Set BLOCKBUSTR_SECRET_KEY to store debrid keys (they're kept encrypted with it).</p>
       )}
       <p className="muted small">
-        Changes apply immediately. Keys set in <code>.env</code> or <code>config.yaml</code> are re-applied on every start.
+        Changes apply immediately. A key in <code>.env</code> or <code>config.yaml</code> only adds its account the first time;
+        after that this page owns the key, and a change here survives restarts.
       </p>
       {data?.Providers.map((p) => (
         <AccountCard key={p} provider={p} account={data.Accounts.find((a) => a.Provider === p)} canStore={data.CanStore} onChanged={reload} />
