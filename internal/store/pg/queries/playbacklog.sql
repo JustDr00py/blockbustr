@@ -121,5 +121,18 @@ WHERE started_at >= @since
 GROUP BY user_id, user_name
 ORDER BY plays DESC, user_name;
 
+-- name: PlaybackUsage :many
+-- Plays since a time, for one user or (no user_id) everyone, grouped by
+-- the addon that offered them, the client, how they were delivered and
+-- where the stream came from: the Playback page's usage breakdowns.
+SELECT addon, client, delivery, link_host,
+       count(*)::bigint AS plays,
+       coalesce(sum(extract(epoch FROM coalesce(stopped_at, last_seen_at) - started_at)), 0)::bigint AS seconds,
+       coalesce(sum(bytes), 0)::bigint AS bytes
+FROM playback_log
+WHERE started_at >= @since
+  AND (sqlc.narg('user_id')::uuid IS NULL OR user_id = sqlc.narg('user_id'))
+GROUP BY addon, client, delivery, link_host;
+
 -- name: PrunePlaybackLog :execrows
 DELETE FROM playback_log WHERE started_at < @before;

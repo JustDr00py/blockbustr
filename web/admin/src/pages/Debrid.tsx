@@ -1,6 +1,7 @@
-import { useState } from "react";
-import { api, type DebridAccount, type DebridListing, type DebridStatus } from "../api";
+import { useEffect, useState } from "react";
+import { api, type DebridAccount, type DebridListing, type DebridStatus, type DebridUsage } from "../api";
 import { ErrorNote, PageHeader, Toggle, useAction, useLoad } from "../ui";
+import { Donut, sliceColor } from "../usage";
 
 const load = () => api<DebridListing>("GET", "/blockbustr/debrid");
 const names: Record<string, string> = { realdebrid: "Real-Debrid", torbox: "TorBox", offcloud: "Offcloud" };
@@ -20,7 +21,108 @@ export default function Debrid() {
       {data?.Providers.map((p) => (
         <AccountCard key={p} provider={p} account={data.Accounts.find((a) => a.Provider === p)} canStore={data.CanStore} onChanged={reload} />
       ))}
+      <ProviderUsagePanel />
     </>
+  );
+}
+
+// Lookup outcomes, in bar order: good first.
+const OUTCOMES: { key: string; label: string; color: string; note: string }[] = [
+  { key: "served", label: "Served", color: "var(--ok)", note: "the account gave a working link" },
+  { key: "cached_elsewhere", label: "Cached elsewhere", color: "var(--accent)", note: "passed over for a later account that had it cached" },
+  { key: "not_cached", label: "Not cached", color: "var(--warn)", note: "added, still downloading" },
+  { key: "refused", label: "Refused", color: "#8a5cd6", note: "the account wouldn't take it: full queue, bad key, outage" },
+  { key: "failed", label: "Failed", color: "var(--danger)", note: "the torrent failed, had no video, or the link didn't work" },
+];
+const USAGE_PERIODS = [1, 7, 30];
+
+function ProviderUsagePanel() {
+  const [days, setDays] = useState(1);
+  const [usage, setUsage] = useState<DebridUsage>();
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    let live = true;
+    api<DebridUsage>("GET", `/blockbustr/debrid/usage?days=${days}`)
+      .then((u) => {
+        if (!live) return;
+        setUsage(u);
+        setError(undefined);
+      })
+      .catch((e) => {
+        if (live) setError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [days]);
+  const rows = usage?.Providers ?? [];
+  const total = rows.reduce((n, p) => n + p.Total, 0);
+  const scale = Math.max(1, ...rows.map((p) => p.Total));
+  return (
+    <div className="card">
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <h2 style={{ margin: 0 }}>Provider usage</h2>
+        <div className="row">
+          {USAGE_PERIODS.map((d) => (
+            <button key={d} className={d === days ? "primary" : ""} onClick={() => setDays(d)}>{d === 1 ? "24h" : `${d}d`}</button>
+          ))}
+        </div>
+      </div>
+      <p className="muted small">
+        Lookups that reached blockbustr's own accounts. Links an addon resolved with its own debrid keys don't reach them,
+        and a link answered from the cache isn't asked again.
+      </p>
+      <ErrorNote error={error} />
+      {usage && total === 0 && <p className="muted">No lookups on these accounts in this period.</p>}
+      {total > 0 && (
+        <>
+          <div className="usage" style={{ marginBottom: 12 }}>
+            <Donut values={rows.map((p) => p.Total)} total={total} label={total === 1 ? "lookup" : "lookups"} />
+            <div className="usage-rows">
+              {rows.map((p, i) => (
+                <div key={p.Provider} className="usage-row">
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <span><i className="swatch" style={{ background: sliceColor(i) }} />{names[p.Provider] ?? p.Provider}</span>
+                    <span className="muted small">
+                      {p.Total.toLocaleString()} {p.Total === 1 ? "lookup" : "lookups"}
+                      {` · ${Math.round(((p.Outcomes.served ?? 0) * 100) / p.Total)}% served`}
+                    </span>
+                  </div>
+                  <div style={{ width: `${Math.max(2, (p.Total / scale) * 100)}%` }}>
+                    <div className="usage-bar">
+                      {OUTCOMES.filter((o) => (p.Outcomes[o.key] ?? 0) > 0).map((o) => (
+                        <span key={o.key} style={{ flexGrow: p.Outcomes[o.key], background: o.color }} title={`${o.label}: ${p.Outcomes[o.key]}`} />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ))}
+              <div className="row small muted usage-legend">
+                {OUTCOMES.map((o) => (
+                  <span key={o.key} title={o.note}><i className="swatch" style={{ background: o.color }} />{o.label}</span>
+                ))}
+              </div>
+            </div>
+          </div>
+          <table>
+            <thead>
+              <tr><th>Provider</th>{OUTCOMES.map((o) => <th key={o.key} title={o.note}>{o.label}</th>)}<th>Total</th></tr>
+            </thead>
+            <tbody>
+              {rows.map((p) => (
+                <tr key={p.Provider}>
+                  <td>{names[p.Provider] ?? p.Provider}</td>
+                  {OUTCOMES.map((o) => (
+                    <td key={o.key} className={(p.Outcomes[o.key] ?? 0) === 0 ? "muted" : ""}>{(p.Outcomes[o.key] ?? 0).toLocaleString()}</td>
+                  ))}
+                  <td>{p.Total.toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+    </div>
   );
 }
 

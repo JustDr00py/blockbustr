@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sort"
+	"time"
 
 	"github.com/sysadmin/blockbustr/internal/auth"
 	"github.com/sysadmin/blockbustr/internal/debrid"
 	"github.com/sysadmin/blockbustr/internal/jfapi"
 	"github.com/sysadmin/blockbustr/internal/provider"
+	"github.com/sysadmin/blockbustr/internal/store/pg/db"
 )
 
 // DebridManager manages the debrid accounts (debrid.Manager).
@@ -32,6 +35,7 @@ func (a *api) registerDebrid(rt *jfapi.Router) {
 		return
 	}
 	rt.Get("/blockbustr/debrid", a.requireAdmin(a.listDebrid))
+	rt.Get("/blockbustr/debrid/usage", a.requireAdmin(a.debridUsage))
 	rt.Post("/blockbustr/debrid/{provider}", a.requireAdmin(a.putDebrid))
 	rt.Delete("/blockbustr/debrid/{provider}", a.requireAdmin(a.deleteDebrid))
 	rt.Get("/blockbustr/debrid/{provider}/status", a.requireAdmin(a.debridStatus))
@@ -64,6 +68,53 @@ func (a *api) listDebrid(w http.ResponseWriter, r *http.Request, _ auth.Session)
 		"Providers": []provider.Name{provider.RealDebrid, provider.TorBox, provider.Offcloud},
 		"CanStore":  a.Debrid.CanStore(),
 	})
+}
+
+// providerUsage is what one account answered over the period: lookups by
+// outcome (resolve.Usage*).
+type providerUsage struct {
+	Provider provider.Name
+	Total    int64
+	Outcomes map[string]int64
+}
+
+// debridUsage serves GET /blockbustr/debrid/usage?days=<n> (default 1):
+// each account's lookups by outcome, busiest account first.
+func (a *api) debridUsage(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+	days := 1
+	if n, ok := jfapi.QueryOf(r).Int("days"); ok && n > 0 && n <= 3650 {
+		days = n
+	}
+	rows, err := a.Queries.DebridUsageSince(r.Context(), time.Now().AddDate(0, 0, -days))
+	if err != nil {
+		a.internalError(w, r, err)
+		return
+	}
+	jfapi.WriteJSON(w, r, http.StatusOK, map[string]any{"Days": days, "Providers": summarizeProviderUsage(rows)})
+}
+
+func summarizeProviderUsage(rows []db.DebridUsageSinceRow) []providerUsage {
+	by := map[string]*providerUsage{}
+	for _, row := range rows {
+		u := by[row.Provider]
+		if u == nil {
+			u = &providerUsage{Provider: provider.Name(row.Provider), Outcomes: map[string]int64{}}
+			by[row.Provider] = u
+		}
+		u.Total += row.Count
+		u.Outcomes[row.Outcome] += row.Count
+	}
+	out := make([]providerUsage, 0, len(by))
+	for _, u := range by {
+		out = append(out, *u)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Total != out[j].Total {
+			return out[i].Total > out[j].Total
+		}
+		return out[i].Provider < out[j].Provider
+	})
+	return out
 }
 
 func (a *api) putDebrid(w http.ResponseWriter, r *http.Request, s auth.Session) {

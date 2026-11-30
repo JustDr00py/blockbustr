@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,7 +37,8 @@ import (
 // user recently asked for one (withItemPlaySession).
 //
 // GET /blockbustr/playback?userId=&before=<id>&limit=<n>&days=<n> returns
-// the newest plays before the id and each user's totals over the days.
+// the newest plays before the id, each user's totals over the days and
+// those days' plays broken down by addon, client and stream host.
 
 const (
 	playbackLogFlush = 30 * time.Second // proxied bytes are added at least this often
@@ -363,8 +367,86 @@ type playbackTotal struct {
 type playbackResponse struct {
 	Entries []playbackEntry
 	Totals  []playbackTotal
+	Usage   playbackUsage // over Days, for the user asked for or everyone
 	Days    int
 	More    bool // older entries exist (ask again with before = the last id)
+}
+
+// playbackUsage breaks the period's plays down by where they came from
+// and what played them.
+type playbackUsage struct {
+	Plays, Seconds, Bytes int64
+	Addons                []usageGroup // the addon that offered the version
+	Clients               []usageGroup // the app that played it
+	Hosts                 []usageGroup // the domain the stream came from
+}
+
+// usageGroup is one addon, client or host: its plays, split by delivery.
+type usageGroup struct {
+	Name                  string
+	Plays, Seconds, Bytes int64
+	Deliveries            map[string]int64 // plays per delivery ("" when unknown)
+}
+
+// summarizeUsage folds the grouped rows into each breakdown, busiest first.
+func summarizeUsage(rows []db.PlaybackUsageRow) playbackUsage {
+	var u playbackUsage
+	addons, clients, hosts := map[string]*usageGroup{}, map[string]*usageGroup{}, map[string]*usageGroup{}
+	add := func(m map[string]*usageGroup, name string, r db.PlaybackUsageRow) {
+		g := m[name]
+		if g == nil {
+			g = &usageGroup{Name: name, Deliveries: map[string]int64{}}
+			m[name] = g
+		}
+		g.Plays += r.Plays
+		g.Seconds += r.Seconds
+		g.Bytes += r.Bytes
+		g.Deliveries[r.Delivery] += r.Plays
+	}
+	for _, r := range rows {
+		u.Plays += r.Plays
+		u.Seconds += r.Seconds
+		u.Bytes += r.Bytes
+		add(addons, r.Addon, r)
+		add(clients, r.Client, r)
+		add(hosts, hostDomain(r.LinkHost), r)
+	}
+	u.Addons, u.Clients, u.Hosts = sortedGroups(addons), sortedGroups(clients), sortedGroups(hosts)
+	return u
+}
+
+func sortedGroups(m map[string]*usageGroup) []usageGroup {
+	out := make([]usageGroup, 0, len(m))
+	for _, g := range m {
+		out = append(out, *g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Plays != out[j].Plays {
+			return out[i].Plays > out[j].Plays
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// hostDomain is the domain a stream host belongs to, so a debrid service's
+// many download servers (lon1.download.real-debrid.com) count as one: the
+// last two labels, or three under a two-letter country code with a short
+// second level (example.co.uk). IP addresses and single labels stay as
+// they are.
+func hostDomain(host string) string {
+	if host == "" || net.ParseIP(host) != nil {
+		return host
+	}
+	labels := strings.Split(strings.TrimSuffix(strings.ToLower(host), "."), ".")
+	n := 2
+	if len(labels) >= 3 && len(labels[len(labels)-1]) == 2 && len(labels[len(labels)-2]) <= 3 {
+		n = 3
+	}
+	if len(labels) <= n {
+		return strings.Join(labels, ".")
+	}
+	return strings.Join(labels[len(labels)-n:], ".")
 }
 
 func (a *api) registerPlaybackLog(rt *jfapi.Router) {
@@ -395,12 +477,21 @@ func (a *api) getPlaybackLog(w http.ResponseWriter, r *http.Request, _ auth.Sess
 		a.internalError(w, r, err)
 		return
 	}
-	totals, err := a.Queries.PlaybackTotals(r.Context(), time.Now().AddDate(0, 0, -days))
+	since := time.Now().AddDate(0, 0, -days)
+	totals, err := a.Queries.PlaybackTotals(r.Context(), since)
 	if err != nil {
 		a.internalError(w, r, err)
 		return
 	}
-	out := playbackResponse{Entries: make([]playbackEntry, 0, len(rows)), Totals: make([]playbackTotal, 0, len(totals)), Days: days}
+	usage, err := a.Queries.PlaybackUsage(r.Context(), db.PlaybackUsageParams{Since: since, UserID: p.UserID})
+	if err != nil {
+		a.internalError(w, r, err)
+		return
+	}
+	out := playbackResponse{
+		Entries: make([]playbackEntry, 0, len(rows)), Totals: make([]playbackTotal, 0, len(totals)),
+		Usage: summarizeUsage(usage), Days: days,
+	}
 	if len(rows) == int(p.Lim) {
 		rows, out.More = rows[:len(rows)-1], true
 	}

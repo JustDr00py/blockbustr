@@ -115,3 +115,21 @@ details > summary { cursor: pointer; color: var(--accent); }
   tr { border-bottom: 1px solid var(--border); padding: 8px 0; }
   td { border: none; padding: 3px 0; }
 }
+
+/* Playback usage breakdowns (usage.tsx) */
+.usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 0 14px; }
+.usage { display: flex; gap: 18px; align-items: flex-start; }
+.donut { width: 120px; flex: none; }
+.donut-value { font-size: 20px; font-weight: 700; fill: var(--text); }
+.donut-label { font-size: 10px; fill: var(--muted); }
+.usage-rows { flex: 1; min-width: 0; display: grid; gap: 10px; }
+.usage-row .row { flex-wrap: nowrap; overflow-wrap: anywhere; }
+.usage-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--border); margin-top: 4px; }
+.usage-bar > span { min-width: 2px; }
+.swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: baseline; }
+.usage-legend { margin-bottom: 10px; gap: 12px; }
+@media (max-width: 720px) {
+  .usage-grid { grid-template-columns: 1fr; }
+  .usage { flex-direction: column; align-items: center; }
+  .usage-rows { width: 100%; }
+}

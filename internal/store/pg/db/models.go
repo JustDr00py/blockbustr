@@ -54,6 +54,13 @@ type DebridTorrent struct {
 	CheckedAt time.Time
 }
 
+type DebridUsageHourly struct {
+	Provider string
+	Hour     time.Time
+	Outcome  string
+	Count    int64
+}
+
 type Device struct {
 	ID           string
 	UserID       uuid.UUID

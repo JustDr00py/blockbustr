@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type PlaybackEntry, type PlaybackResponse, type PlaybackTotal } from "../api";
 import { bytes, ErrorNote, PageHeader, timeAgo } from "../ui";
+import Usage from "../usage";
 
 // GET /blockbustr/playback: who played what, which version and addon, how
-// it reached the player and what blockbustr proxied for it. Debrid usage of
+// it reached the player and what blockbustr proxied for it, with the
+// period's plays broken down by addon, client and stream host (usage.tsx). Debrid usage of
 // links an addon resolved with its own keys shows here only as these plays;
 // the debrid service's account page has the real traffic totals.
 
@@ -17,6 +19,8 @@ function duration(seconds: number): string {
   const m = Math.round((seconds % 3600) / 60);
   return h > 0 ? `${h} h ${m} min` : `${m} min`;
 }
+
+const period = (days: number) => (days === 1 ? "Last 24 hours" : `Last ${days} days`);
 
 function watched(e: PlaybackEntry): string {
   const end = new Date(e.StoppedAt ?? e.LastSeenAt).getTime();
@@ -43,7 +47,7 @@ function Totals({ rows, days, user, onPick }: {
 }) {
   return (
     <div className="card">
-      <h2>Per user, last {days === 1 ? "24 hours" : `${days} days`}</h2>
+      <h2>Per user, {period(days).toLowerCase()}</h2>
       {rows.length === 0 ? (
         <p className="muted">Nothing played in this period.</p>
       ) : (
@@ -129,12 +133,35 @@ export default function PlaybackPage() {
     <>
       <PageHeader title="Playback">
         <select value={days} onChange={(e) => setDays(Number(e.target.value))} aria-label="Totals period">
-          {PERIODS.map((d) => <option key={d} value={d}>{d === 1 ? "Last 24 hours" : `Last ${d} days`}</option>)}
+          {PERIODS.map((d) => <option key={d} value={d}>{period(d)}</option>)}
         </select>
       </PageHeader>
       <ErrorNote error={error} />
       {data && (
         <>
+          <div className="grid">
+            <div className="card stat">
+              <div className="muted small">Plays{user ? ` by ${userName ?? "this user"}` : ""}</div>
+              <div className="value">{data.Usage.Plays.toLocaleString()}</div>
+              <div className="muted small">{period(data.Days)}</div>
+            </div>
+            <div className="card stat">
+              <div className="muted small">Time playing</div>
+              <div className="value">{duration(data.Usage.Seconds)}</div>
+            </div>
+            <div className="card stat">
+              <div className="muted small">Proxied</div>
+              <div className="value">{bytes(data.Usage.Bytes)}</div>
+              <div className="muted small">through this server</div>
+            </div>
+            {!user && (
+              <div className="card stat">
+                <div className="muted small">Users who played</div>
+                <div className="value">{data.Totals.length}</div>
+              </div>
+            )}
+          </div>
+          <Usage usage={data.Usage} />
           <Totals rows={data.Totals} days={data.Days} user={user} onPick={setUser} />
           <div className="card">
             <div className="row" style={{ justifyContent: "space-between" }}>

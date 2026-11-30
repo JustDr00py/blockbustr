@@ -196,6 +196,20 @@ export interface DebridListing {
   CanStore: boolean;
 }
 
+// GET /blockbustr/debrid/usage?days=: each account's lookups over the last
+// Days by outcome (served, not_cached, cached_elsewhere, refused, failed),
+// busiest first. Lookups answered from the link cache aren't counted.
+export interface ProviderUsage {
+  Provider: string;
+  Total: number;
+  Outcomes: Record<string, number>;
+}
+
+export interface DebridUsage {
+  Days: number;
+  Providers: ProviderUsage[];
+}
+
 export interface DebridStatus {
   OK: boolean;
   PremiumUntil?: string;
@@ -244,7 +258,7 @@ export interface PlaybackEntry {
   PlayMethod: string;
   SourceName: string;
   Addon: string;
-  Delivery: "" | "local" | "proxied" | "redirected";
+  Delivery: "" | "local" | "proxied" | "redirected" | "remuxed" | "transcoded";
   LinkHost: string;
   Bytes: number;
   PositionTicks: number;
@@ -263,9 +277,29 @@ export interface PlaybackTotal {
   LastPlayed: string;
 }
 
+// One addon, client or stream host over the period; Deliveries counts its
+// plays by delivery ("" when no stream request was seen).
+export interface UsageGroup {
+  Name: string;
+  Plays: number;
+  Seconds: number;
+  Bytes: number;
+  Deliveries: Record<string, number>;
+}
+
+export interface PlaybackUsage {
+  Plays: number;
+  Seconds: number;
+  Bytes: number;
+  Addons: UsageGroup[];
+  Clients: UsageGroup[];
+  Hosts: UsageGroup[];
+}
+
 export interface PlaybackResponse {
   Entries: PlaybackEntry[];
   Totals: PlaybackTotal[];
+  Usage: PlaybackUsage; // over Days, for the userId asked for or everyone
   Days: number;
   More: boolean;
 }

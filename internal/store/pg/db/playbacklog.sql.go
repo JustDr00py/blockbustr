@@ -270,6 +270,63 @@ func (q *Queries) PlaybackTotals(ctx context.Context, since time.Time) ([]Playba
 	return items, nil
 }
 
+const playbackUsage = `-- name: PlaybackUsage :many
+SELECT addon, client, delivery, link_host,
+       count(*)::bigint AS plays,
+       coalesce(sum(extract(epoch FROM coalesce(stopped_at, last_seen_at) - started_at)), 0)::bigint AS seconds,
+       coalesce(sum(bytes), 0)::bigint AS bytes
+FROM playback_log
+WHERE started_at >= $1
+  AND ($2::uuid IS NULL OR user_id = $2)
+GROUP BY addon, client, delivery, link_host
+`
+
+type PlaybackUsageParams struct {
+	Since  time.Time
+	UserID *uuid.UUID
+}
+
+type PlaybackUsageRow struct {
+	Addon    string
+	Client   string
+	Delivery string
+	LinkHost string
+	Plays    int64
+	Seconds  int64
+	Bytes    int64
+}
+
+// Plays since a time, for one user or (no user_id) everyone, grouped by
+// the addon that offered them, the client, how they were delivered and
+// where the stream came from: the Playback page's usage breakdowns.
+func (q *Queries) PlaybackUsage(ctx context.Context, arg PlaybackUsageParams) ([]PlaybackUsageRow, error) {
+	rows, err := q.db.Query(ctx, playbackUsage, arg.Since, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PlaybackUsageRow{}
+	for rows.Next() {
+		var i PlaybackUsageRow
+		if err := rows.Scan(
+			&i.Addon,
+			&i.Client,
+			&i.Delivery,
+			&i.LinkHost,
+			&i.Plays,
+			&i.Seconds,
+			&i.Bytes,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const prunePlaybackLog = `-- name: PrunePlaybackLog :execrows
 DELETE FROM playback_log WHERE started_at < $1
 `

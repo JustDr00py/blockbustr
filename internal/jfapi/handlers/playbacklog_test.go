@@ -92,6 +92,10 @@ func TestPlaybackLog(t *testing.T) {
 	if len(got.Totals) != 1 || got.Totals[0].Plays != 2 || got.Totals[0].Bytes != 14 || got.Days != playbackLogDays {
 		t.Errorf("totals: %+v", got.Totals)
 	}
+	if u := got.Usage; u.Plays != 2 || u.Bytes != 14 || len(u.Hosts) != 1 || u.Hosts[0].Name != "127.0.0.1" ||
+		u.Hosts[0].Deliveries[deliveryProxied] != 1 || u.Hosts[0].Deliveries[deliveryRedirected] != 1 {
+		t.Errorf("usage: %+v", u)
+	}
 
 	// Filtered by user, and paged.
 	rec = call(t, f.h, "GET", "/blockbustr/playback?limit=1&userId="+u.ID.String(), authz, "")
@@ -103,8 +107,8 @@ func TestPlaybackLog(t *testing.T) {
 	rec = call(t, f.h, "GET", "/blockbustr/playback?userId="+uuid.NewString(), authz, "")
 	got = playbackResponse{}
 	_ = json.Unmarshal(rec.Body.Bytes(), &got)
-	if len(got.Entries) != 0 {
-		t.Errorf("another user's log: %+v", got.Entries)
+	if len(got.Entries) != 0 || got.Usage.Plays != 0 {
+		t.Errorf("another user's log: %+v %+v", got.Entries, got.Usage)
 	}
 }
 

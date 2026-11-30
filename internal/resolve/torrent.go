@@ -118,6 +118,7 @@ func (r *Resolver) torrent(ctx context.Context, src Source) (Link, time.Duration
 		for _, p := range r.addOrder(ctx, src.InfoHash) {
 			id, _, err := p.AddMagnet(ctx, "magnet:?xt=urn:btih:"+src.InfoHash)
 			if err != nil {
+				r.record(ctx, p.Name(), UsageRefused)
 				r.warn(ctx, "debrid account refused a torrent; trying the next", "provider", p.Name(), "err", err)
 				errs = append(errs, fmt.Errorf("%s: %w", p.Name(), err))
 				continue
@@ -135,6 +136,7 @@ func (r *Resolver) torrent(ctx context.Context, src Source) (Link, time.Duration
 	p := r.account(k.Provider)
 	t, err := p.Torrent(ctx, k.TorrentID)
 	if err != nil {
+		r.record(ctx, k.Provider, UsageFailed)
 		return Link{}, 0, fmt.Errorf("resolve: %s: %w", k.Provider, err)
 	}
 	return r.torrentLink(ctx, p, k, t, src)
@@ -148,6 +150,7 @@ func (r *Resolver) torrentLink(ctx context.Context, p provider.Provider, k Known
 	case provider.StatusError:
 		// A dead or failed torrent never becomes playable: drop it so the
 		// next try starts over (possibly on another account).
+		r.record(ctx, k.Provider, UsageFailed)
 		_ = p.Delete(ctx, k.TorrentID)
 		if r.Torrents != nil {
 			_ = r.Torrents.Forget(ctx, k.Provider, k.Hash)
@@ -156,11 +159,13 @@ func (r *Resolver) torrentLink(ctx context.Context, p provider.Provider, k Known
 	case provider.StatusReady:
 	default:
 		r.save(ctx, k)
+		r.record(ctx, k.Provider, UsageNotCached)
 		return Link{}, 0, fmt.Errorf("%w (%s)", ErrDownloading, k.Provider)
 	}
 	r.save(ctx, k)
 	f, ok := pickFile(t.Files, src.FileIdx, src.FileName)
 	if !ok {
+		r.record(ctx, k.Provider, UsageFailed)
 		return Link{}, 0, fmt.Errorf("%w: %s torrent has no video file", ErrNotResolvable, k.Provider)
 	}
 	return r.debrid(ctx, Source{Kind: Debrid, Provider: k.Provider, TorrentID: k.TorrentID, FileID: f.ID})
@@ -215,6 +220,7 @@ func (r *Resolver) rank(n provider.Name) int {
 func (r *Resolver) addOrder(ctx context.Context, hash string) []provider.Provider {
 	order := r.order()
 	first := -1
+	var uncached []provider.Name // answered that they don't have it
 	if len(order) > 1 {
 		ictx, cancel := context.WithTimeout(ctx, instantBudget)
 		defer cancel()
@@ -230,6 +236,13 @@ func (r *Resolver) addOrder(ctx context.Context, hash string) []provider.Provide
 					break find
 				}
 			}
+			uncached = append(uncached, n)
+		}
+	}
+	if first > 0 {
+		// Accounts ahead of the one that has it cached were passed over.
+		for _, n := range uncached {
+			r.record(ctx, n, UsageCachedElsewhere)
 		}
 	}
 	out := make([]provider.Provider, 0, len(order))

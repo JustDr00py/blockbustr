@@ -292,6 +292,9 @@ type Resolver struct {
 	Torrents TorrentStore
 	// Log reports a jellybird target that had to be followed after all.
 	Log *slog.Logger
+	// Usage counts what the accounts answered (usage.go); nil counts
+	// nothing.
+	Usage UsageRecorder
 
 	flight singleflight.Group
 }
@@ -413,6 +416,7 @@ func (r *Resolver) debrid(ctx context.Context, src Source) (Link, time.Duration,
 	}
 	link, expiry, err := p.FileLink(ctx, src.TorrentID, src.FileID)
 	if err != nil {
+		r.record(ctx, src.Provider, UsageFailed)
 		return Link{}, 0, fmt.Errorf("resolve: %s: %w", src.Provider, err)
 	}
 	// What the file is, before it's offered or played. Only a link that
@@ -422,8 +426,10 @@ func (r *Resolver) debrid(ctx context.Context, src Source) (Link, time.Duration,
 	_, err = r.follow(cctx, link)
 	cancel()
 	if errors.Is(err, ErrNotVideo) {
+		r.record(ctx, src.Provider, UsageFailed)
 		return Link{}, 0, fmt.Errorf("resolve: %s file %s: %w", src.Provider, src.FileID, err)
 	}
+	r.record(ctx, src.Provider, UsageServed)
 	return Link{URL: link, Private: true}, linkTTL(expiry, time.Now()), nil
 }
 

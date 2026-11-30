@@ -267,7 +267,7 @@ func run() error {
 	})
 	handlers.Register(router, handlers.Deps{
 		Config: cfg, ServerID: dto.IDFromUUID(serverID), Auth: authSvc, Queries: queries, DB: pool, Log: log, Library: scanner, Images: imageStore, Cache: rc,
-		Resolver: &resolve.Resolver{Cache: rc, Accounts: accounts, Torrents: torrents, Log: log}, Probe: scanner,
+		Resolver: &resolve.Resolver{Cache: rc, Accounts: accounts, Torrents: torrents, Log: log, Usage: resolve.PGUsage{Q: queries}}, Probe: scanner,
 		Transcoding: transcoding, MonthlyBytes: monthly,
 		Settings:  settingsStore,
 		Subtitles: &subtitles.Store{Dir: filepath.Join(cfg.Paths.Cache, "subtitles")},
@@ -562,6 +562,9 @@ func pruneDaily(ctx context.Context, q *sqlcdb.Queries, log *slog.Logger) {
 		// Quota usage only ever looks at this month: a year is plenty.
 		if _, err := q.PruneUserBytes(ctx, time.Now().Add(-playbackLogKeep)); err != nil && ctx.Err() == nil {
 			log.Warn("pruning per-user bytes failed", "err", err)
+		}
+		if _, err := q.PruneDebridUsage(ctx, time.Now().Add(-playbackLogKeep)); err != nil && ctx.Err() == nil {
+			log.Warn("pruning debrid usage failed", "err", err)
 		}
 		if n, err := q.PruneChoiceProbes(ctx, time.Now().Add(-choiceProbeKeep)); err != nil {
 			if ctx.Err() == nil {
