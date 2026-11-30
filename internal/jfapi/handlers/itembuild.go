@@ -12,7 +12,6 @@ import (
 	"github.com/sysadmin/blockbustr/internal/jfapi"
 	"github.com/sysadmin/blockbustr/internal/jfapi/dto"
 	"github.com/sysadmin/blockbustr/internal/store/pg/db"
-	"github.com/sysadmin/blockbustr/internal/stremio"
 )
 
 // BaseItemDto for library items (Movie, Series, Season, Episode). The field
@@ -174,13 +173,13 @@ func (a *api) loadItemBatch(ctx context.Context, user *uuid.UUID, items []db.Ite
 			// One title's details list its stream choices as versions; lists
 			// never ask the addons.
 			if len(items) == 1 {
-				if err := a.addStreamChoices(ctx, b, items[0], false, stremio.Prefs{}); err != nil {
+				if err := a.addStreamVersions(ctx, b, items[0]); err != nil {
 					return nil, err
 				}
-				// None remembered: collect now, waiting a little so the first
-				// view usually lists them; a slower addon is announced later.
+				// No pool yet: collect now, waiting a little so the first view
+				// usually lists them; a slower addon is announced later.
 				if len(b.sources[items[0].ID]) == 0 && a.waitPrefetch(ctx, a.prefetchStreamChoices(ctx, items[0])) {
-					if err := a.addStreamChoices(ctx, b, items[0], false, stremio.Prefs{}); err != nil {
+					if err := a.addStreamVersions(ctx, b, items[0]); err != nil {
 						return nil, err
 					}
 				}

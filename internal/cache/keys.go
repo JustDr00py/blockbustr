@@ -28,6 +28,7 @@ const (
 	SearchTTL         = time.Hour
 	PlaySessionTTL    = 24 * time.Hour   // a PlaybackInfo decision, read by stream/HLS requests
 	StreamSetTTL      = 12 * time.Hour   // addon streams offered for a title, refreshed on PlaybackInfo
+	StreamPoolTTL     = 25 * time.Minute // an item's collected, profile-neutral stream pool, reused across plays
 	StreamBadTTL      = 6 * time.Hour    // a stream choice that failed to play isn't offered again for this long
 	StreamPrefetchTTL = time.Minute      // one background collection per title while its details are opened
 	StreamNoneTTL     = 15 * time.Minute // a title whose collection and retries all found nothing
@@ -64,6 +65,12 @@ func StremioStreamsKey(addon, typ, id string) Key {
 // StreamSetKey holds the addon streams offered as an item's media sources
 // (DESIGN §7.3), so stream requests find the one a client picked.
 func StreamSetKey(item string) Key { return Key("streamset:" + item) }
+
+// StreamPoolKey holds an item's collected, profile-neutral stream pool: the
+// addons are asked once per TTL and each user's request projects (re-ranks
+// and slots) it with their own policy caps, so the picker and playback agree
+// on which versions exist without a collection per play.
+func StreamPoolKey(item string) Key { return Key("streampool:" + item) }
 
 // ChoiceItemKey holds the item an addon stream choice belongs to, so a
 // client that asks for a version as an item of its own finds its title.

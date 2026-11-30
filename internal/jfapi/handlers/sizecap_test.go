@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
-
 	"github.com/sysadmin/blockbustr/internal/jfapi/dto"
 	"github.com/sysadmin/blockbustr/internal/resolve"
 	"github.com/sysadmin/blockbustr/internal/stremio"
@@ -39,7 +37,7 @@ func TestCatalogVersionsSizeCapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	big := dto.IDFromUUID(uuid.NewSHA1(itemID.UUID(), []byte("url:"+cdn.URL+"/big.mkv"))).String()
+	big := dto.IDFromUUID(testChoiceID(itemID.UUID(), fs.offers["movie/tt0133093"][0].Stream)).String()
 	admin := `MediaBrowser Token="` + captureToken + `"`
 	newUser := func(name, policy string) string {
 		t.Helper()

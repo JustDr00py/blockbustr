@@ -19,6 +19,7 @@ import (
 
 	"github.com/sysadmin/blockbustr/internal/cache"
 	"github.com/sysadmin/blockbustr/internal/events"
+	"github.com/sysadmin/blockbustr/internal/jfapi/dto"
 	"github.com/sysadmin/blockbustr/internal/media"
 	"github.com/sysadmin/blockbustr/internal/provider"
 	"github.com/sysadmin/blockbustr/internal/resolve"
@@ -71,18 +72,25 @@ type SubtitleChoice struct {
 // streamSet is what streamset:{item} holds: the latest pick's choices,
 // then the previous pick's — a client still playing one of those (a
 // quality change re-picks under different prefs) or pinning one by id
-// finds it — and the title's subtitles. Picks older than that drop off,
-// so the versions a title offers stay two picks deep however many
+// finds it — the versions a client explicitly picked recently (Pinned,
+// which survive re-picks), and the title's subtitles. Picks older than
+// that drop off, so the versions a title offers stay bounded however many
 // devices and qualities ask for it.
 type streamSet struct {
 	Choices   []StreamChoice
 	Earlier   []StreamChoice
+	Pinned    []StreamChoice
 	Subtitles []SubtitleChoice
 }
 
 // All is every choice still resolvable by id, the latest pick first.
 func (s streamSet) All() []StreamChoice {
 	out := append([]StreamChoice{}, s.Choices...)
+	for _, c := range s.Pinned {
+		if !hasChoice(out, c.ID) {
+			out = append(out, c)
+		}
+	}
 	for _, c := range s.Earlier {
 		if !hasChoice(out, c.ID) {
 			out = append(out, c)
@@ -97,6 +105,25 @@ const firstAddonSubtitle = 100
 
 // maxStreamSet bounds how many choices are remembered per item.
 const maxStreamSet = 12
+
+// maxPinned bounds how many explicitly picked versions survive re-picks.
+const maxPinned = 3
+
+// streamPool is what streampool:{item} holds: the addons' streams for a
+// title, parsed and ranked once with profile-neutral prefs (poolPrefs), so
+// every user's request projects (re-ranks and slots) the same collection
+// with its own caps instead of re-collecting per play — a re-collection
+// reordered Comet's answers and evicted the version being played mid-burst.
+// Subtitles ride along.
+type streamPool struct {
+	Ranked    []stremio.Ranked
+	Subtitles []SubtitleChoice
+}
+
+// poolTierMax bounds a title's pool to the best few of each height tier, so a
+// title with many 4K releases still offers 1080p and lower versions to
+// project for devices capped below 4K.
+const poolTierMax = 10
 
 // stremioRef is the addon type and id a catalog item's streams are asked
 // for: its path is stremio:{type}:{id} ("stremio:series:tt0944947:1:2").
@@ -205,7 +232,252 @@ func (a *api) loadStreamSet(ctx context.Context, item uuid.UUID) (streamSet, boo
 		return set, false
 	}
 	ok, err := a.Cache.GetJSON(ctx, cache.StreamSetKey(item.String()), &set)
-	return set, err == nil && ok && len(set.Choices) > 0
+	return set, err == nil && ok && (len(set.Choices) > 0 || len(set.Pinned) > 0)
+}
+
+// loadPool is the item's shared stream pool, ok false when there's none
+// (never collected, or expired).
+func (a *api) loadPool(ctx context.Context, item uuid.UUID) (streamPool, bool) {
+	var pool streamPool
+	if a.Cache == nil {
+		return pool, false
+	}
+	ok, err := a.Cache.GetJSON(ctx, cache.StreamPoolKey(item.String()), &pool)
+	return pool, err == nil && ok && len(pool.Ranked) > 0
+}
+
+func (a *api) savePool(ctx context.Context, item uuid.UUID, pool streamPool) error {
+	if a.Cache == nil {
+		return nil
+	}
+	return a.Cache.SetJSON(ctx, cache.StreamPoolKey(item.String()), pool, cache.StreamPoolTTL)
+}
+
+// poolPrefs are the profile-neutral inputs the pool is ranked with: the
+// server's config (languages, groups, filters, runtime), but no user's caps,
+// codecs or sticky release. Each request re-scores the pool with its own
+// setPrefs, so a user's versions are stable however the pool was built.
+func (a *api) poolPrefs(it db.Item) stremio.Prefs {
+	cfg := a.live().Stremio.Streams
+	prefs := stremio.Prefs{
+		Languages: a.preferredLanguages(), Allow: cfg.AllowGroups, Deny: cfg.DenyGroups,
+		HEVC: true, AV1: true, HDR: true, DV: true, // neutral: penalise no codec or range
+	}
+	if it.RuntimeTicks != nil {
+		prefs.Runtime = time.Duration(*it.RuntimeTicks) * 100
+	}
+	if f, err := stremio.NewFilter(cfg.Filters); err == nil {
+		prefs.Filter = f
+	}
+	return prefs
+}
+
+// rankPrefs are the inputs that decide which versions an item offers and,
+// before device tuning, their order: the server's config (poolPrefs), the
+// user's policy caps (capsOf) and the release a series sticks to (viewerOf),
+// plus device signals overlaid from device. A capped or H.264-only client
+// ranks versions it can't play lower (scoreOverHeight/codec/bitrate), but
+// never drops them: the offered set is decided by setPrefs so details and
+// playback agree, and the device only reorders and picks transcode-vs-direct.
+func (a *api) rankPrefs(ctx context.Context, it db.Item, device stremio.Prefs) stremio.Prefs {
+	prefs := a.poolPrefs(it)
+	prefs.Sticky = a.seriesRelease(ctx, viewerOf(ctx), it)
+	caps := capsOf(ctx)
+	prefs.MaxSize = caps.Size
+	prefs.MaxHeight = minCap(prefs.MaxHeight, caps.Height)
+	prefs.HEVC, prefs.AV1, prefs.HDR, prefs.DV = device.HEVC, device.AV1, device.HDR, device.DV
+	prefs.MaxBitrate = device.MaxBitrate
+	prefs.MaxHeight = minCap(prefs.MaxHeight, device.MaxHeight)
+	return prefs
+}
+
+// setPrefs are the inputs that decide which versions an item offers and their
+// order: rankPrefs with a neutral device (all codecs and ranges, no bitrate or
+// height cap). The details picker and PlaybackInfo both project the pool with
+// these, so a version one lists is one the other offers, for the same user.
+func (a *api) setPrefs(ctx context.Context, it db.Item) stremio.Prefs {
+	return a.rankPrefs(ctx, it, stremio.Prefs{HEVC: true, AV1: true, HDR: true, DV: true})
+}
+
+// collectPool returns the item's shared stream pool, collecting it (and its
+// subtitles) once and caching it for StreamPoolTTL: within the TTL every play
+// and details of the title reuses the same collection, so a re-collect can't
+// reorder or evict a version being played. No streams is not an error (and
+// nothing is cached, so a retry re-collects).
+func (a *api) collectPool(ctx context.Context, it db.Item) (streamPool, error) {
+	if pool, ok := a.loadPool(ctx, it.ID); ok {
+		return pool, nil
+	}
+	typ, ids, ok := a.addonIDs(ctx, it)
+	if !ok || a.Streams == nil {
+		return streamPool{}, nil
+	}
+	// Subtitles don't hold the versions up: AIOStreams' often run into the
+	// addon timeout (6 s), past the details' wait (2026-10-12). Those that
+	// miss the collection are added to the pool when they come.
+	subsc := make(chan []SubtitleChoice, 1)
+	go func() {
+		sctx := context.WithoutCancel(ctx) // the collection may be answered already
+		subs, err := a.Streams.Subtitles(sctx, typ, ids[0])
+		if err != nil {
+			a.Log.WarnContext(sctx, "subtitle collection failed", "item", it.ID, "err", err)
+			close(subsc)
+			return
+		}
+		subsc <- pickSubtitles(subs, a.Config.Stremio.Subtitles.Languages, a.Config.Stremio.Subtitles.PerLanguage)
+	}()
+	var offers []stremio.Offer
+	var err error
+	for _, id := range ids {
+		if offers, err = a.Streams.Collect(ctx, typ, id); err != nil || len(offers) > 0 {
+			break
+		}
+	}
+	if err != nil {
+		return streamPool{}, err
+	}
+	pool := streamPool{Ranked: boundPool(stremio.Rank(offers, a.poolPrefs(it)))}
+	// Subtitles cached by the addons are usually in by now; others are added
+	// to the pool when they come.
+	subs, subsIn := []SubtitleChoice(nil), false
+	select {
+	case subs, subsIn = <-subsc:
+	case <-time.After(subtitleGrace):
+	}
+	pool.Subtitles = subs
+	if a.Cache == nil || len(pool.Ranked) == 0 {
+		return pool, nil
+	}
+	if err := a.savePool(ctx, it.ID, pool); err != nil {
+		return streamPool{}, err
+	}
+	_ = a.Cache.Delete(ctx, cache.StreamNoneKey(it.ID.String())) // it has versions after all
+	if !subsIn {
+		go a.addPoolSubtitles(context.WithoutCancel(ctx), it.ID, subsc)
+	}
+	return pool, nil
+}
+
+// addPoolSubtitles adds subtitles that missed the pool's collection to the
+// pool (and the item's set, if one is remembered) when they come; a failed
+// collection leaves them.
+func (a *api) addPoolSubtitles(ctx context.Context, item uuid.UUID, subsc <-chan []SubtitleChoice) {
+	subs, ok := <-subsc
+	if !ok || a.Cache == nil {
+		return
+	}
+	a.setMu.Lock()
+	defer a.setMu.Unlock()
+	if pool, ok := a.loadPool(ctx, item); ok {
+		pool.Subtitles = subs
+		if err := a.savePool(ctx, item, pool); err != nil {
+			a.Log.WarnContext(ctx, "storing pool subtitles failed", "item", item, "err", err)
+		}
+	}
+	if set, ok := a.loadStreamSet(ctx, item); ok {
+		set.Subtitles = subs
+		if err := a.Cache.SetJSON(ctx, cache.StreamSetKey(item.String()), set, cache.StreamSetTTL); err != nil {
+			a.Log.WarnContext(ctx, "storing subtitles failed", "item", item, "err", err)
+		}
+	}
+}
+
+// boundPool keeps the best few of each height tier, so a title with many 4K
+// releases still offers 1080p and lower versions to project for devices
+// capped below 4K. ranked is best first; the kept entries stay best first.
+func boundPool(ranked []stremio.Ranked) []stremio.Ranked {
+	kept := make([]stremio.Ranked, 0, min(len(ranked), 3*poolTierMax))
+	uhd, hd, sd := 0, 0, 0
+	for _, r := range ranked {
+		switch {
+		case r.Info.Height >= 2160:
+			if uhd >= poolTierMax {
+				continue
+			}
+			uhd++
+		case r.Info.Height >= 1080:
+			if hd >= poolTierMax {
+				continue
+			}
+			hd++
+		default:
+			if sd >= poolTierMax {
+				continue
+			}
+			sd++
+		}
+		kept = append(kept, r)
+	}
+	return kept
+}
+
+// projectStreams re-scores the pool for prefs (setPrefs) and applies the slot
+// quotas, giving the versions this request offers: the ones every path
+// (details, PlaybackInfo, byte serving) finds by id. prefs must be setPrefs so
+// the offered ids are the same across paths for a user.
+func (a *api) projectStreams(ctx context.Context, it db.Item, pool streamPool, prefs stremio.Prefs) []StreamChoice {
+	cfg := a.live().Stremio.Streams
+	uhd, hd := max(cfg.UHDSlots, 0), max(cfg.HDSlots, 0)
+	ranked := stremio.RankPool(pool.Ranked, prefs)
+	bad := a.badChoices(ctx, it.ID)
+	caps := versionCaps{prefs.MaxHeight, prefs.MaxSize}
+	avail := make([]stremio.Ranked, 0, len(ranked))
+	for _, r := range ranked {
+		if bad[streamChoice(it.ID, r, prefs.Runtime).ID] || !caps.allows(r.Info.Height, r.Info.Size) {
+			continue
+		}
+		avail = append(avail, r)
+	}
+	picked := pickSlots(avail, uhd, hd, uhd+hd)
+	choices := make([]StreamChoice, 0, len(picked))
+	for _, r := range picked {
+		choices = append(choices, streamChoice(it.ID, r, prefs.Runtime))
+	}
+	return choices
+}
+
+// findPoolChoice finds the pool version want names, scored with setPrefs but
+// before the slot quota: a version the user picked still plays when fresher
+// releases filled its slots (it stays within the user's caps).
+func (a *api) findPoolChoice(ctx context.Context, it db.Item, pool streamPool, want string, caps versionCaps) (StreamChoice, bool) {
+	prefs := a.setPrefs(ctx, it)
+	for _, r := range pool.Ranked {
+		c := streamChoice(it.ID, r, prefs.Runtime)
+		if sameID(want, dto.IDFromUUID(c.ID).String()) && caps.allows(r.Info.Height, r.Info.Size) {
+			return c, true
+		}
+	}
+	return StreamChoice{}, false
+}
+
+// pickSlots is the best uhd slots at 2160p and up, the best hd slots below,
+// then the best remaining until total; best first. avail is best first.
+// Slots a bucket can't fill spill to the rest, so several 4K releases can't
+// crowd 1080p out of the picker.
+func pickSlots(avail []stremio.Ranked, uhd, hd, total int) []stremio.Ranked {
+	picked := make([]stremio.Ranked, 0, total)
+	var rest []stremio.Ranked
+	nUHD, nHD := 0, 0
+	for _, r := range avail {
+		switch {
+		case r.Info.Height >= 2160 && nUHD < uhd:
+			nUHD++
+			picked = append(picked, r)
+		case r.Info.Height < 2160 && nHD < hd:
+			nHD++
+			picked = append(picked, r)
+		default:
+			rest = append(rest, r)
+		}
+	}
+	for _, r := range rest {
+		if len(picked) == total {
+			break
+		}
+		picked = append(picked, r)
+	}
+	slices.SortStableFunc(picked, func(x, y stremio.Ranked) int { return cmp.Compare(y.Score, x.Score) })
+	return picked
 }
 
 // addStreamChoices gives a catalog item without stored sources its stream
@@ -236,6 +508,33 @@ func (a *api) addStreamChoices(ctx context.Context, b *itemBatch, it db.Item, co
 		for id, st := range streams {
 			b.streams[id] = st
 		}
+	}
+	return nil
+}
+
+// addStreamVersions gives a catalog item's details its stream versions,
+// projected from the shared pool for the viewer's caps and sticky release:
+// the very ids PlaybackInfo offers them, so a version the picker lists always
+// plays. With no pool yet (never collected) it adds nothing, and the details
+// wait for prefetchStreamChoices to collect it.
+func (a *api) addStreamVersions(ctx context.Context, b *itemBatch, it db.Item) error {
+	if _, _, ok := stremioRef(it); !ok || len(b.sources[it.ID]) > 0 {
+		return nil
+	}
+	pool, ok := a.loadPool(ctx, it.ID)
+	if !ok {
+		return nil
+	}
+	choices := a.projectStreams(ctx, it, pool, a.setPrefs(ctx, it))
+	if len(choices) == 0 {
+		return nil
+	}
+	all := stickyFirst(choices, a.seriesRelease(ctx, viewerOf(ctx), it))
+	var streams map[uuid.UUID][]db.MediaStream
+	b.sources[it.ID], streams = choiceSources(it, all, pool.Subtitles)
+	applyProbes(b.sources[it.ID], streams, a.loadChoiceProbes(ctx, all), a.preferredAudio())
+	for id, st := range streams {
+		b.streams[id] = st
 	}
 	return nil
 }
@@ -300,7 +599,7 @@ func (a *api) prefetchStreamChoices(ctx context.Context, it db.Item) *prefetch {
 	if _, _, ok := stremioRef(it); !ok {
 		return nil
 	}
-	if _, ok := a.loadStreamSet(ctx, it.ID); ok {
+	if _, ok := a.loadPool(ctx, it.ID); ok {
 		return nil
 	}
 	var none bool
@@ -551,118 +850,21 @@ func (a *api) loadPlaySources(ctx context.Context, b *itemBatch, it db.Item) err
 	return a.addStreamChoices(ctx, b, it, true, streamPrefs(media.DeviceProfile{}, 0))
 }
 
-// pickStreams collects and ranks a catalog item's streams for prefs, and
-// its subtitles, in parallel; remembers the best few streams
-// (stremio.streams.top) ahead of earlier choices; and returns this pick:
-// the streams best first, and the subtitles in so far (addSubtitles adds
-// later ones). No streams is not an error: the item keeps its placeholder
-// source.
-func (a *api) pickStreams(ctx context.Context, it db.Item, prefs stremio.Prefs) (streamSet, error) {
-	typ, ids, ok := a.addonIDs(ctx, it)
-	if !ok || a.Streams == nil {
-		return streamSet{}, nil
-	}
-	// Subtitles don't hold the versions up: AIOStreams' often run into the
-	// addon timeout (6 s), past the details' wait (2026-10-12). Those that
-	// miss the pick are added to its set when they come.
-	subsc := make(chan []SubtitleChoice, 1)
-	go func() {
-		sctx := context.WithoutCancel(ctx) // the pick may be answered already
-		subs, err := a.Streams.Subtitles(sctx, typ, ids[0])
-		if err != nil {
-			a.Log.WarnContext(sctx, "subtitle collection failed", "item", it.ID, "err", err)
-			close(subsc)
-			return
-		}
-		subsc <- pickSubtitles(subs, a.Config.Stremio.Subtitles.Languages, a.Config.Stremio.Subtitles.PerLanguage)
-	}()
-	var offers []stremio.Offer
-	var err error
-	for _, id := range ids {
-		if offers, err = a.Streams.Collect(ctx, typ, id); err != nil || len(offers) > 0 {
-			break
-		}
-	}
-	if err != nil {
-		return streamSet{}, err
-	}
-	cfg := a.live().Stremio.Streams
-	prefs.Languages, prefs.Allow, prefs.Deny = a.preferredLanguages(), cfg.AllowGroups, cfg.DenyGroups
-	// Validation compiled the expressions already; one that fails here
-	// leaves the filter off rather than the title without versions.
-	if f, ferr := stremio.NewFilter(cfg.Filters); ferr != nil {
-		a.Log.WarnContext(ctx, "stream filters not applied", "err", ferr)
-	} else {
-		prefs.Filter = f
-	}
-	if prefs.Runtime == 0 && it.RuntimeTicks != nil {
-		prefs.Runtime = time.Duration(*it.RuntimeTicks) * 100 // ticks are 100 ns
-	}
-	ranked := stremio.Rank(offers, prefs)
-	uhd, hd := max(cfg.UHDSlots, 0), max(cfg.HDSlots, 0)
-	total := uhd + hd
-	// A client or user that caps height or size never sees past it: the
-	// slots it would have wasted on 4K go to versions it can play.
-	avail := make([]stremio.Ranked, 0, len(ranked))
-	bad := a.badChoices(ctx, it.ID)
-	for _, r := range ranked {
-		if bad[streamChoice(it.ID, r, prefs.Runtime).ID] || !(versionCaps{prefs.MaxHeight, prefs.MaxSize}).allows(r.Info.Height, r.Info.Size) {
-			continue
-		}
-		avail = append(avail, r)
-	}
-	// Quotas before rank: the best uhd_slots at 2160p and up, the best
-	// hd_slots below it, so several 4K releases can't crowd 1080p out of
-	// the picker. Slots a bucket can't fill spill to the best remaining.
-	picked := make([]stremio.Ranked, 0, total)
-	var rest []stremio.Ranked
-	nUHD, nHD := 0, 0
-	for _, r := range avail {
-		switch {
-		case r.Info.Height >= 2160 && nUHD < uhd:
-			nUHD++
-			picked = append(picked, r)
-		case r.Info.Height < 2160 && nHD < hd:
-			nHD++
-			picked = append(picked, r)
-		default:
-			rest = append(rest, r)
-		}
-	}
-	for _, r := range rest {
-		if len(picked) == total {
-			break
-		}
-		picked = append(picked, r)
-	}
-	// Best first, so the default (first) source is the ranked best.
-	slices.SortStableFunc(picked, func(x, y stremio.Ranked) int { return cmp.Compare(y.Score, x.Score) })
-	choices := make([]StreamChoice, 0, len(picked))
-	for _, r := range picked {
-		choices = append(choices, streamChoice(it.ID, r, prefs.Runtime))
-	}
-	// Subtitles cached by the addons are usually in by now; others are
-	// the set's earlier ones until they come.
-	subs, subsIn := []SubtitleChoice(nil), false
-	select {
-	case subs, subsIn = <-subsc:
-	case <-time.After(subtitleGrace):
-	}
-	pick := streamSet{Choices: choices, Subtitles: subs}
+// materializeSet remembers choices (the versions a projection offers) as the
+// item's stream set: its Choices, the previous pick's as Earlier (a client
+// still on one finds it), and explicitly picked versions as Pinned (they
+// survive re-projections). The byte-serving endpoints and the sticky release
+// read it. Subtitles empty falls back to the set's own.
+func (a *api) materializeSet(ctx context.Context, it db.Item, choices []StreamChoice, subs []SubtitleChoice) error {
 	if len(choices) == 0 || a.Cache == nil {
-		return pick, nil
+		return nil
 	}
 	a.setMu.Lock()
 	defer a.setMu.Unlock()
 	set, _ := a.loadStreamSet(ctx, it.ID)
-	if !subsIn {
-		pick.Subtitles = set.Subtitles
-		go a.addSubtitles(context.WithoutCancel(ctx), it.ID, subsc)
+	if len(subs) == 0 {
+		subs = set.Subtitles
 	}
-	// The previous pick's choices stay one generation back for clients
-	// still on them; the generation before that drops off, so the
-	// remembered list stays bounded however many devices and qualities
-	// pick this title.
 	earlier := make([]StreamChoice, 0, len(set.Choices))
 	for _, c := range set.Choices {
 		if len(earlier) >= maxStreamSet-len(choices) {
@@ -672,40 +874,50 @@ func (a *api) pickStreams(ctx context.Context, it db.Item, prefs stremio.Prefs) 
 			earlier = append(earlier, c)
 		}
 	}
-	if err := a.Cache.SetJSON(ctx, cache.StreamSetKey(it.ID.String()), streamSet{Choices: choices, Earlier: earlier, Subtitles: pick.Subtitles}, cache.StreamSetTTL); err != nil {
-		return streamSet{}, err
+	var pinned []StreamChoice
+	for _, c := range set.Pinned {
+		if !hasChoice(choices, c.ID) && len(pinned) < maxPinned {
+			pinned = append(pinned, c)
+		}
+	}
+	if err := a.Cache.SetJSON(ctx, cache.StreamSetKey(it.ID.String()), streamSet{Choices: choices, Earlier: earlier, Pinned: pinned, Subtitles: subs}, cache.StreamSetTTL); err != nil {
+		return err
 	}
 	for _, c := range choices {
 		if err := a.Cache.SetJSON(ctx, cache.ChoiceItemKey(c.ID.String()), it.ID, cache.StreamSetTTL); err != nil {
-			return streamSet{}, err
+			return err
 		}
 	}
 	_ = a.Cache.Delete(ctx, cache.StreamNoneKey(it.ID.String())) // it has versions after all
-	return pick, nil
+	return nil
+}
+
+// pickStreams collects (or reuses) a catalog item's shared stream pool,
+// projects it for this request's user (setPrefs: policy caps, sticky
+// release), remembers the versions as the item's stream set (which the
+// byte-serving endpoints and the sticky release read), and returns this pick:
+// the versions best first, and the subtitles in so far. prefs is unused: the
+// offered set is decided by setPrefs so details and playback agree, and a
+// device only reorders afterwards (playableFirst, Decide). No streams is not
+// an error: the item keeps its placeholder source.
+func (a *api) pickStreams(ctx context.Context, it db.Item, _ stremio.Prefs) (streamSet, error) {
+	pool, err := a.collectPool(ctx, it)
+	if err != nil {
+		return streamSet{}, err
+	}
+	choices := a.projectStreams(ctx, it, pool, a.setPrefs(ctx, it))
+	if len(choices) == 0 || a.Cache == nil {
+		return streamSet{Choices: choices, Subtitles: pool.Subtitles}, nil
+	}
+	if err := a.materializeSet(ctx, it, choices, pool.Subtitles); err != nil {
+		return streamSet{}, err
+	}
+	return streamSet{Choices: choices, Subtitles: pool.Subtitles}, nil
 }
 
 // subtitleGrace is how long a pick waits for subtitles once its streams
 // are in.
 const subtitleGrace = 200 * time.Millisecond
-
-// addSubtitles puts the subtitles a pick went without into its title's
-// set when they come; failed (closed) leaves the set's own.
-func (a *api) addSubtitles(ctx context.Context, item uuid.UUID, subsc <-chan []SubtitleChoice) {
-	subs, ok := <-subsc
-	if !ok {
-		return
-	}
-	a.setMu.Lock()
-	defer a.setMu.Unlock()
-	set, ok := a.loadStreamSet(ctx, item)
-	if !ok {
-		return
-	}
-	set.Subtitles = subs
-	if err := a.Cache.SetJSON(ctx, cache.StreamSetKey(item.String()), set, cache.StreamSetTTL); err != nil {
-		a.Log.WarnContext(ctx, "storing subtitles failed", "item", item, "err", err)
-	}
-}
 
 // choiceOwner is the item an addon stream choice id belongs to. Stock
 // Jellyfin keeps each alternate version as an item of its own, so clients
@@ -783,6 +995,41 @@ func hasChoice(list []StreamChoice, id uuid.UUID) bool {
 	return false
 }
 
+// choiceByID is the choice in list whose id matches want (in any spelling).
+func choiceByID(list []StreamChoice, want string) (StreamChoice, bool) {
+	for _, c := range list {
+		if sameID(want, dto.IDFromUUID(c.ID).String()) {
+			return c, true
+		}
+	}
+	return StreamChoice{}, false
+}
+
+// pinStreamChoice remembers c as one of the item's explicitly picked
+// versions, so the re-picks a client's request burst triggers don't evict a
+// version that is being played. Pins are bounded; the oldest drops first.
+func (a *api) pinStreamChoice(ctx context.Context, item uuid.UUID, c StreamChoice) {
+	if a.Cache == nil {
+		return
+	}
+	a.setMu.Lock()
+	defer a.setMu.Unlock()
+	set, _ := a.loadStreamSet(ctx, item)
+	pinned := make([]StreamChoice, 0, maxPinned)
+	pinned = append(pinned, c)
+	for _, p := range set.Pinned {
+		if p.ID != c.ID && len(pinned) < maxPinned {
+			pinned = append(pinned, p)
+		}
+	}
+	set.Pinned = pinned
+	if err := a.Cache.SetJSON(ctx, cache.StreamSetKey(item.String()), set, cache.StreamSetTTL); err != nil {
+		a.Log.WarnContext(ctx, "pin stream choice", "item", item, "err", err)
+		return
+	}
+	_ = a.Cache.SetJSON(ctx, cache.ChoiceItemKey(c.ID.String()), item, cache.StreamSetTTL)
+}
+
 // streamChoice is r as a choice of item, whose runtime (0: unknown) turns
 // its size into a bitrate for the label.
 // estimateBitrate is the average bits/s of size bytes over runtime ticks,
@@ -797,23 +1044,28 @@ func estimateBitrate(size, runtimeTicks int64) int32 {
 
 func streamChoice(item uuid.UUID, r stremio.Ranked, runtime time.Duration) StreamChoice {
 	s := r.Stream
-	key, target := "url:"+s.URL, s.URL
+	idx := -1
+	if s.FileIdx != nil {
+		idx = *s.FileIdx
+	}
+	// The id keys on the release, not the URL: addons like Comet hand out a
+	// fresh opaque /playback link for the same file on every collection, so
+	// a URL-derived id orphans a pick (its probes, fail-marks, play session)
+	// the moment the addon is re-collected. A torrent's id is its infohash;
+	// a plain URL's is a fingerprint of its labels.
+	var key, target string
 	if s.InfoHash != "" {
-		idx := -1
-		if s.FileIdx != nil {
-			idx = *s.FileIdx
-		}
 		target = resolve.Magnet(s.InfoHash, idx, s.Hints.Filename)
-		key = "bt:" + target
+		key = torrentKey(s.InfoHash, idx)
 	} else if hash, service, ok := s.DebridTorrent(); ok {
 		// An addon's debrid link: played through blockbustr's own account
-		// for that service, the link only a fallback. The id stays the
-		// link's, so versions keep their ids.
-		idx := -1
-		if s.FileIdx != nil {
-			idx = *s.FileIdx
-		}
+		// for that service, the link only a fallback. Keying on the torrent
+		// (not the link) keeps the id across re-collections.
 		target = resolve.DebridMagnet(hash, idx, s.Hints.Filename, provider.Name(service), s.URL)
+		key = torrentKey(hash, idx)
+	} else {
+		target = s.URL
+		key = releaseKey(r)
 	}
 	return StreamChoice{
 		ID: uuid.NewSHA1(item, []byte(key)), Name: streamLabel(r, runtime), Target: target,
@@ -821,6 +1073,26 @@ func streamChoice(item uuid.UUID, r stremio.Ranked, runtime time.Duration) Strea
 		Release:  stremio.Release{Group: r.Info.Group, BingeGroup: r.Info.BingeGroup},
 		Duration: int64(r.Info.Duration / time.Second),
 	}
+}
+
+// torrentKey is a version id key for a torrent file: its infohash and index.
+func torrentKey(infoHash string, idx int) string {
+	return fmt.Sprintf("bt:%s/%d", strings.ToLower(infoHash), idx)
+}
+
+// releaseKey is a version id key for a plain-URL stream that doesn't name its
+// torrent: a fingerprint of the release's profile-neutral labels (the addon,
+// the file name or URL path, the size, height and release group), so the same
+// release keeps its id when the addon hands out a new URL.
+func releaseKey(r stremio.Ranked) string {
+	name := r.Stream.Hints.Filename
+	if name == "" && r.Stream.URL != "" {
+		if u, err := url.Parse(r.Stream.URL); err == nil {
+			name = path.Base(u.Path)
+		}
+	}
+	return fmt.Sprintf("rel:%s|%s|%d|%d|%s", r.AddonID, strings.ToLower(strings.TrimSpace(name)),
+		r.Info.Size, r.Info.Height, strings.ToLower(strings.TrimSpace(r.Info.Group)))
 }
 
 // streamContainer guesses the container from the file name or URL path.

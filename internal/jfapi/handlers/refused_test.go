@@ -47,18 +47,22 @@ type refusalFixture struct {
 	item   string // the movie's id
 	prober *garbageProber
 	logs   *lockedBuffer
+	offers map[string]stremio.Offer // by URL path
 }
 
 func newRefusalFixture(t *testing.T, cdn *httptest.Server, paths ...string) *refusalFixture {
 	t.Helper()
 	var offers []stremio.Offer
+	byPath := map[string]stremio.Offer{}
 	for i, p := range paths {
 		height := []string{"2160p", "1080p", "720p", "576p", "480p"}[min(i, 4)]
-		offers = append(offers, stremio.Offer{Addon: "AIO", Stream: stremio.Stream{
+		o := stremio.Offer{Addon: "AIO", Stream: stremio.Stream{
 			Name: "⚡ " + height, URL: cdn.URL + p, Hints: stremio.StreamHints{Filename: strings.TrimPrefix(p, "/")},
-		}})
+		}}
+		offers = append(offers, o)
+		byPath[p] = o
 	}
-	f := &refusalFixture{prober: &garbageProber{calls: map[string]int{}}, logs: &lockedBuffer{}}
+	f := &refusalFixture{prober: &garbageProber{calls: map[string]int{}}, logs: &lockedBuffer{}, offers: byPath}
 	f.sf = newSyncFixture(t, func(d *Deps) {
 		d.Streams = &fakeStreams{offers: map[string][]stremio.Offer{"movie/tt0133093": offers}}
 		d.ChoiceProber = f.prober
@@ -72,13 +76,13 @@ func newRefusalFixture(t *testing.T, cdn *httptest.Server, paths ...string) *ref
 }
 
 // choice is the id of the version at path.
-func (f *refusalFixture) choice(t *testing.T, cdn *httptest.Server, path string) uuid.UUID {
+func (f *refusalFixture) choice(t *testing.T, _ *httptest.Server, path string) uuid.UUID {
 	t.Helper()
 	id, err := dto.ParseID(f.item)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return uuid.NewSHA1(id.UUID(), []byte("url:"+cdn.URL+path))
+	return testChoiceID(id.UUID(), f.offers[path].Stream)
 }
 
 type offered struct {

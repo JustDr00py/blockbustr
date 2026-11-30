@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -229,11 +230,7 @@ func (a *api) playbackInfo(w http.ResponseWriter, r *http.Request, s auth.Sessio
 	rows := b.sources[it.ID]
 	allSources := false
 	if _, _, ok := stremioRef(it); ok && len(rows) == 0 {
-		prefs := streamPrefs(profile, maxBitrate)
-		prefs.Sticky = a.seriesRelease(r.Context(), s.UserID, it)
-		prefs.MaxHeight = minCap(prefs.MaxHeight, s.MaxHeight)
-		prefs.MaxSize = s.MaxSize
-		rows = a.offerStreams(r, b, it, prefs, req.MediaSourceId)
+		rows = a.offerStreams(r, b, it, req.MediaSourceId)
 		// The item id stands for the best choice: a client asking for it
 		// (from the details' placeholder) gets every choice.
 		allSources = req.MediaSourceId != nil && sameID(*req.MediaSourceId, dto.IDFromUUID(it.ID).String())
@@ -392,30 +389,77 @@ func playedAudio(ms dto.MediaSourceInfo) *dto.MediaStream {
 
 // offerStreams picks a catalog item's streams for this client (DESIGN
 // §7.3) and returns them as sources, best first. An earlier choice the
-// client asks for by id is added after them. When collection fails or finds
-// nothing, the item keeps its placeholder.
-func (a *api) offerStreams(r *http.Request, b *itemBatch, it db.Item, prefs stremio.Prefs, want *string) []db.MediaSource {
-	pick, err := a.pickStreams(r.Context(), it, prefs)
-	if err != nil {
-		a.Log.WarnContext(r.Context(), "stream collection failed", "item", it.ID, "err", err)
+// client asks for by id is offered even if this pick dropped it. When
+// collection fails or finds nothing, the item keeps its placeholder.
+func (a *api) offerStreams(r *http.Request, b *itemBatch, it db.Item, want *string) []db.MediaSource {
+	ctx := r.Context()
+	explicit := want != nil && *want != "" && !sameID(*want, dto.IDFromUUID(it.ID).String())
+	caps := capsOf(ctx)
+	// The remembered set is the last projection; an explicit pick already in
+	// it is answered from it, so the play path never waits on a collection
+	// that could evict the pick mid-burst. The pool refreshes behind it.
+	prior, _ := a.loadStreamSet(ctx, it.ID)
+	priorCapped := withinCaps(prior.All(), caps)
+
+	var choices []StreamChoice
+	var subs []SubtitleChoice
+	fromSet := false
+	if explicit {
+		if _, ok := choiceByID(priorCapped, *want); ok {
+			choices, subs, fromSet = priorCapped, prior.Subtitles, true
+		}
 	}
-	choices := pick.Choices
-	if want != nil && *want != "" && !sameID(*want, dto.IDFromUUID(it.ID).String()) {
-		if set, ok := a.loadStreamSet(r.Context(), it.ID); ok {
-			for _, c := range withinCaps(set.All(), capsOf(r.Context())) {
-				if sameID(*want, dto.IDFromUUID(c.ID).String()) && !hasChoice(choices, c.ID) {
+	if !fromSet {
+		// Collect the shared pool once per TTL and project it for this user's
+		// policy caps and sticky release: the same ids the details picker
+		// listed (setPrefs), so a version shown is one PlaybackInfo offers.
+		pool, err := a.collectPool(ctx, it)
+		if err != nil {
+			a.Log.WarnContext(ctx, "stream collection failed", "item", it.ID, "err", err)
+		}
+		choices, subs = a.projectStreams(ctx, it, pool, a.setPrefs(ctx, it)), pool.Subtitles
+		if len(choices) > 0 {
+			if err := a.materializeSet(ctx, it, choices, subs); err != nil {
+				a.Log.WarnContext(ctx, "storing stream set failed", "item", it.ID, "err", err)
+			}
+		}
+		// A version the user picked that this projection's slots dropped (its
+		// slot filled by a fresher release) still plays when it's in the pool,
+		// within the user's caps.
+		if explicit {
+			if _, ok := choiceByID(choices, *want); !ok {
+				if c, ok := a.findPoolChoice(ctx, it, pool, *want, caps); ok {
 					choices = append(choices, c)
 				}
 			}
 		}
 	}
+	if explicit {
+		// The freshest target wins, then the remembered set: whichever the
+		// client picked is offered, and pinned so the next projection keeps it.
+		if _, ok := choiceByID(choices, *want); !ok {
+			if c, ok := choiceByID(priorCapped, *want); ok {
+				choices = append(choices, c)
+			}
+		}
+		if c, ok := choiceByID(choices, *want); ok {
+			a.pinStreamChoice(ctx, it.ID, c)
+		}
+	}
+	if fromSet {
+		go func() {
+			if _, err := a.pickStreams(context.WithoutCancel(ctx), it, stremio.Prefs{}); err != nil {
+				a.Log.WarnContext(context.WithoutCancel(ctx), "stream refresh failed", "item", it.ID, "err", err)
+			}
+		}()
+	}
 	// A version the user just picked is probed again though its last probe
 	// failed (a burst of refusals passes): the pick, not an old failure,
 	// decides what plays.
-	if want != nil && *want != "" && !sameID(*want, dto.IDFromUUID(it.ID).String()) && a.Cache != nil {
+	if explicit && a.Cache != nil {
 		for _, c := range choices {
-			if sameID(*want, dto.IDFromUUID(c.ID).String()) && a.probeFailed(r.Context(), c) {
-				_ = a.Cache.Delete(r.Context(), choiceProbeFailKey(c.ID))
+			if sameID(*want, dto.IDFromUUID(c.ID).String()) && a.probeFailed(ctx, c) {
+				_ = a.Cache.Delete(ctx, choiceProbeFailKey(c.ID))
 			}
 		}
 	}
@@ -423,7 +467,7 @@ func (a *api) offerStreams(r *http.Request, b *itemBatch, it db.Item, prefs stre
 	// client switch audio, and start in the preferred language. The one
 	// the client asked for goes first, so a probe limit never skips it.
 	a.probeChoices(r.Context(), it.ID, pickedFirst(choices, want), probeWait)
-	rows, streams := choiceSources(it, choices, pick.Subtitles)
+	rows, streams := choiceSources(it, choices, subs)
 	applyProbes(rows, streams, a.loadChoiceProbes(r.Context(), choices), a.preferredAudio())
 	for id, st := range streams {
 		b.streams[id] = st

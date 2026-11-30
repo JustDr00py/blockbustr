@@ -319,13 +319,15 @@ func TestCatalogStreamsAsMediaSources(t *testing.T) {
 		t.Error("details or lists asked the addons")
 	}
 
-	// Expired choices: a stream request collects again.
+	// Expired choices and pool: a stream request collects again.
 	id, err := dto.ParseID(matrix.Id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rc.Delete(t.Context(), cache.StreamSetKey(id.UUID().String())); err != nil {
-		t.Fatal(err)
+	for _, k := range []cache.Key{cache.StreamSetKey(id.UUID().String()), cache.StreamPoolKey(id.UUID().String())} {
+		if err := rc.Delete(t.Context(), k); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if code := stream(matrix.Id); code != 200 && code != 302 {
 		t.Errorf("stream after expiry: %d", code)
@@ -519,8 +521,9 @@ func TestCatalogVersionsSpillToBest(t *testing.T) {
 	}
 }
 
-// A client that caps its height never sees past it: the versions it's
-// offered all fit, and the 4K slots go to what it can play.
+// A client that caps its height still sees the 4K versions: the set is
+// decided by the user's policy cap (here none), and a device's height only
+// reorders what it can play (a 4K version transcodes down), never drops it.
 func TestCatalogVersionsHeightCapped(t *testing.T) {
 	fs := &fakeStreams{offers: map[string][]stremio.Offer{"movie/tt0133093": {
 		{Addon: "A", Stream: stremio.Stream{Name: "4k", URL: "https://cdn.example/4a.mkv"}},
@@ -536,16 +539,17 @@ func TestCatalogVersionsHeightCapped(t *testing.T) {
 		t.Errorf("uncapped versions (%d): %v", len(names), names)
 	}
 	names := versionNames(t, sf.h, matrix.Id, auth, cappedProfile)
-	if len(names) != 2 || counted(names, "2160p") != 0 || counted(names, "1080p") != 2 {
+	if len(names) != 4 || counted(names, "2160p") != 2 || counted(names, "1080p") != 2 {
 		t.Errorf("capped versions (%d): %v", len(names), names)
 	}
 }
 
-// The remembered versions stay two picks deep: each device or quality
-// adds its pick's versions and keeps the previous pick's (a client still
-// playing one, or pinning its id, finds it), but the pick before that
-// drops off instead of accumulating.
-func TestStreamSetTwoPicksDeep(t *testing.T) {
+// Every device projects the same offered versions from the shared pool: a
+// client's height or codec only reorders and decides transcode-vs-direct, it
+// never drops a version (the policy cap decides what exists). The details
+// picker and PlaybackInfo agree on the set, and a version picked by id still
+// plays after the switches above replaced the set.
+func TestVersionsSameAcrossDevices(t *testing.T) {
 	fs := &fakeStreams{offers: map[string][]stremio.Offer{"movie/tt0133093": {
 		{Addon: "A", Stream: stremio.Stream{Name: "4k", URL: "https://cdn.example/4a.mkv"}},
 		{Addon: "A", Stream: stremio.Stream{Name: "4k", URL: "https://cdn.example/4b.mkv"}},
@@ -568,37 +572,125 @@ func TestStreamSetTwoPicksDeep(t *testing.T) {
 		}
 		return out.MediaSources
 	}
-	details := func() []string {
-		t.Helper()
-		rec := call(t, sf.h, "GET", "/Items/"+matrix.Id, auth, "")
-		var out struct {
-			MediaSources []struct{ Name string }
+	// rest is the versions after the first, whose id the item stands for, as a
+	// sorted key: the same versions whatever order this device ranks them in.
+	rest := func(srcs []src) string {
+		var ids []string
+		for _, s := range srcs[min(1, len(srcs)):] {
+			ids = append(ids, s.Id)
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
-			t.Fatalf("details: %d %v %s", rec.Code, err, rec.Body)
-		}
-		var names []string
-		for _, s := range out.MediaSources {
-			names = append(names, s.Name)
-		}
-		return names
+		slices.Sort(ids)
+		return strings.Join(ids, ",")
 	}
-
-	// Three devices: uncapped, 1080-capped, 720-capped.
-	playback(h264Profile)
-	fhd := playback(cappedProfile)
-	playback(strings.Replace(cappedProfile, `"1080"`, `"720"`, 1))
-
-	names := details()
-	if counted(names, "2160p") != 0 || counted(names, "1080p") != 2 || counted(names, "720p") != 2 {
-		t.Errorf("remembered versions (%d): %v; want the last two picks only", len(names), names)
+	uncapped, capped := playback(h264Profile), playback(cappedProfile)
+	low := playback(strings.Replace(cappedProfile, `"1080"`, `"720"`, 1))
+	if len(uncapped) != 6 {
+		t.Fatalf("versions (%d): %v", len(uncapped), uncapped)
 	}
-	// A client pinning a version from the previous pick still gets it
-	// (fhd[1]: the first choice of a pick answers to the item id).
-	pinned := fhd[1].Id
-	got := playback(`{"MediaSourceId":"` + pinned + `"}`)
-	if len(got) != 1 || got[0].Id != pinned {
-		t.Errorf("pinned previous-pick source: %+v", got)
+	if rest(uncapped) != rest(capped) || rest(uncapped) != rest(low) {
+		t.Errorf("a device changed the offered set:\n uncapped %v\n 1080 %v\n 720 %v", uncapped, capped, low)
+	}
+	// The details picker lists the same versions, so one it shows plays.
+	var detail struct{ MediaSources []src }
+	getJSON(t, sf.h, "/Items/"+matrix.Id, &detail)
+	if rest(detail.MediaSources) != rest(uncapped) {
+		t.Errorf("details picker %v != playback %v", detail.MediaSources, uncapped)
+	}
+	// A version picked by id plays, though the switches above replaced the set.
+	pick := uncapped[3]
+	if got := playback(`{"MediaSourceId":"` + pick.Id + `"}`); len(got) != 1 || got[0].Name != pick.Name {
+		t.Errorf("picked version %s (%s): %+v", pick.Id, pick.Name, got)
+	}
+}
+
+// Two users project different versions from one shared pool: the pool is
+// collected once (device- and user-neutral), and each request keeps only what
+// its policy cap allows. The details picker agrees with playback for each.
+func TestPoolProjectsPerUserCaps(t *testing.T) {
+	fs := &fakeStreams{offers: map[string][]stremio.Offer{"movie/tt0133093": {
+		{Addon: "A", Stream: stremio.Stream{Name: "4k", URL: "https://cdn.example/4a.mkv"}},
+		{Addon: "A", Stream: stremio.Stream{Name: "4k", URL: "https://cdn.example/4b.mkv"}},
+		{Addon: "A", Stream: stremio.Stream{Name: "1080p", URL: "https://cdn.example/f1.mkv"}},
+		{Addon: "A", Stream: stremio.Stream{Name: "1080p", URL: "https://cdn.example/f2.mkv"}},
+	}}}
+	sf := newSyncFixture(t, func(d *Deps) { d.Streams = fs })
+	sf.syncAll(t)
+	matrix := sf.children(t, sf.views(t)["Popular Movies"].Id)[0]
+	admin := `MediaBrowser Token="` + captureToken + `"`
+	rec := call(t, sf.h, "POST", "/Users/New", admin, `{"Name":"hd","Password":"pw"}`)
+	var u struct{ Id string }
+	if json.Unmarshal(rec.Body.Bytes(), &u) != nil || u.Id == "" {
+		t.Fatalf("create hd: %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, sf.h, "POST", "/Users/"+u.Id+"/Policy", admin, `{"MaxVideoHeight":1080,"EnableMediaPlayback":true}`); rec.Code != 204 {
+		t.Fatalf("policy hd: %d %s", rec.Code, rec.Body)
+	}
+	hd := userClient(t, sf, "hd", "pw")
+
+	if names := versionNames(t, sf.h, matrix.Id, admin, `{}`); len(names) != 4 || counted(names, "2160p") != 2 {
+		t.Errorf("uncapped versions (%d): %v", len(names), names)
+	}
+	hdNames := versionNames(t, sf.h, matrix.Id, hd, `{}`)
+	if len(hdNames) != 2 || counted(hdNames, "2160p") != 0 || counted(hdNames, "1080p") != 2 {
+		t.Errorf("capped versions (%d): %v", len(hdNames), hdNames)
+	}
+	// One collection serves both users: the second projection reused the pool.
+	if n := fs.calls.Load(); n != 1 {
+		t.Errorf("pool collected %d times, want 1", n)
+	}
+	// The capped user's picker shows no 4K either, so nothing it lists fails.
+	drec := call(t, sf.h, "GET", "/Items/"+matrix.Id, hd, "")
+	var detail struct{ MediaSources []struct{ Name string } }
+	if drec.Code != 200 || json.Unmarshal(drec.Body.Bytes(), &detail) != nil {
+		t.Fatalf("hd details: %d %s", drec.Code, drec.Body)
+	}
+	if len(detail.MediaSources) != 2 {
+		t.Errorf("hd picker (%d): %v", len(detail.MediaSources), detail.MediaSources)
+	}
+	for _, s := range detail.MediaSources {
+		if strings.HasPrefix(s.Name, "2160p") {
+			t.Errorf("hd picker shows 4K: %v", detail.MediaSources)
+		}
+	}
+}
+
+// A version the projection's slots dropped still plays when a client asks for
+// it by id: it's in the shared pool, within the user's caps.
+func TestPickedVersionOutsideSlots(t *testing.T) {
+	var rc *cache.Cache
+	var offers []stremio.Offer
+	for i, h := range []string{"2160p", "2160p", "2160p", "1080p", "1080p", "1080p", "720p", "576p"} {
+		offers = append(offers, stremio.Offer{Addon: "A", Stream: stremio.Stream{Name: h, URL: fmt.Sprintf("https://cdn.example/%d-%s.mkv", i, h)}})
+	}
+	fs := &fakeStreams{offers: map[string][]stremio.Offer{"movie/tt0133093": offers}}
+	sf := newSyncFixture(t, func(d *Deps) { d.Streams = fs; rc = d.Cache })
+	sf.syncAll(t)
+	matrix := sf.children(t, sf.views(t)["Popular Movies"].Id)[0]
+	auth := `MediaBrowser Token="` + captureToken + `"`
+	// 3 uhd + 4 hd slots (7) from 8 offers: the lowest (576p) is dropped.
+	if offered := versionNames(t, sf.h, matrix.Id, auth, `{}`); len(offered) != 7 || counted(offered, "576p") != 0 {
+		t.Fatalf("offered (%d): %v", len(offered), offered)
+	}
+	id, err := dto.ParseID(matrix.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pool streamPool
+	if ok, err := rc.GetJSON(t.Context(), cache.StreamPoolKey(id.UUID().String()), &pool); !ok || err != nil {
+		t.Fatalf("pool: %v %v", ok, err)
+	}
+	var want StreamChoice
+	for _, r := range pool.Ranked {
+		if r.Info.Height == 576 {
+			want = streamChoice(id.UUID(), r, 0)
+		}
+	}
+	if want.ID == uuid.Nil {
+		t.Fatal("576p not in the pool")
+	}
+	got := versionNames(t, sf.h, matrix.Id, auth, `{"MediaSourceId":"`+dto.IDFromUUID(want.ID).String()+`"}`)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "576p") {
+		t.Errorf("picked 576p (%s): %v", want.ID, got)
 	}
 }
 
@@ -775,7 +867,7 @@ func TestCatalogStreamFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocked := dto.IDFromUUID(uuid.NewSHA1(itemID.UUID(), []byte("url:"+cdn.URL+"/blocked.mkv"))).String()
+	blocked := dto.IDFromUUID(testChoiceID(itemID.UUID(), fs.offers["movie/tt0133093"][0].Stream)).String()
 	auth := `MediaBrowser Token="` + captureToken + `"`
 	offered := func() []string {
 		rec := call(t, sf.h, "POST", "/Items/"+matrix.Id+"/PlaybackInfo", auth, `{}`)
@@ -1312,7 +1404,7 @@ func TestCatalogVersionsUserCapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	uhd := dto.IDFromUUID(uuid.NewSHA1(itemID.UUID(), []byte("url:"+cdn.URL+"/4a.mkv"))).String()
+	uhd := dto.IDFromUUID(testChoiceID(itemID.UUID(), fs.offers["movie/tt0133093"][0].Stream)).String()
 	admin := `MediaBrowser Token="` + captureToken + `"`
 	rec := call(t, sf.h, "POST", "/Users/New", admin, `{"Name":"guest","Password":"pw"}`)
 	var guest struct{ Id string }
@@ -1407,10 +1499,68 @@ func TestChoiceProbesLimited(t *testing.T) {
 	if n := pr.calls.Load(); n != 1 {
 		t.Errorf("probes = %d, want 1 (probe_versions)", n)
 	}
-	sd := dto.IDFromUUID(uuid.NewSHA1(itemID.UUID(), []byte("url:"+cdn.URL+"/c.mkv"))).String()
+	sd := dto.IDFromUUID(testChoiceID(itemID.UUID(), fs.offers["movie/tt0133093"][2].Stream)).String()
 	versionNames(t, sf.h, matrix.Id, auth, `{"MediaSourceId":"`+sd+`"}`)
 	if n := pr.calls.Load(); n != 2 {
 		t.Errorf("probes after picking the 720p = %d, want 2", n)
+	}
+}
+
+// A version a client picked is offered even after the addon's fresh
+// collection drops it (a burst of PlaybackInfo re-collects the title): the
+// remembered set still has it, and picking it pins it across the next picks.
+func TestPickedVersionFromRememberedSet(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { serveVideo(w, "x") }))
+	t.Cleanup(cdn.Close)
+	keep := stremio.Stream{Name: "2160p", URL: cdn.URL + "/keep.mkv"}
+	other := stremio.Stream{Name: "1080p", URL: cdn.URL + "/other.mkv"}
+	// The addon's fresh collection offers only the 1080p: keep was a version
+	// an earlier pick remembered.
+	fs := &fakeStreams{offers: map[string][]stremio.Offer{"movie/tt0133093": {{Addon: "A", Stream: other}}}}
+	var dep *Deps
+	sf := newSyncFixture(t, func(d *Deps) {
+		dep = d
+		d.Streams = fs
+		d.Resolver = &resolve.Resolver{Cache: d.Cache, Log: testutil.Discard()}
+	})
+	sf.syncAll(t)
+	matrix := sf.children(t, sf.views(t)["Popular Movies"].Id)[0]
+	itemID, err := dto.ParseID(matrix.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := cache.StreamSetKey(itemID.UUID().String())
+	choice := func(s stremio.Stream) StreamChoice {
+		return streamChoice(itemID.UUID(), stremio.Ranked{Offer: stremio.Offer{Stream: s}, Info: stremio.Parse(s)}, 0)
+	}
+	keepChoice, otherChoice := choice(keep), choice(other)
+	// As an earlier pick left it: the remembered set has keep a generation
+	// back, the latest pick only the 1080p.
+	if err := dep.Cache.SetJSON(t.Context(), key, streamSet{Choices: []StreamChoice{otherChoice}, Earlier: []StreamChoice{keepChoice}}, cache.StreamSetTTL); err != nil {
+		t.Fatal(err)
+	}
+	auth := `MediaBrowser Token="` + captureToken + `"`
+	keepID := dto.IDFromUUID(keepChoice.ID).String()
+
+	// Picked: offered though the fresh collection dropped it.
+	if names := versionNames(t, sf.h, matrix.Id, auth, `{"MediaSourceId":"`+keepID+`"}`); counted(names, "2160p") != 1 {
+		t.Fatalf("picked version from the remembered set: %v", names)
+	}
+	// A default play re-picks (the 1080p only); keep survives as a pin.
+	versionNames(t, sf.h, matrix.Id, auth, `{}`)
+	var set streamSet
+	if ok, err := dep.Cache.GetJSON(t.Context(), key, &set); err != nil || !ok {
+		t.Fatalf("stream set: %v %v", ok, err)
+	}
+	if hasChoice(set.Choices, keepChoice.ID) {
+		t.Error("keep is in the latest pick, not only pinned")
+	}
+	if !hasChoice(set.Pinned, keepChoice.ID) {
+		t.Errorf("picked version not pinned across the re-pick: %+v", set)
+	}
+	// Still offered when picked again.
+	if names := versionNames(t, sf.h, matrix.Id, auth, `{"MediaSourceId":"`+keepID+`"}`); counted(names, "2160p") != 1 {
+		t.Errorf("pinned version no longer offered: %v", names)
 	}
 }
 
@@ -1747,8 +1897,15 @@ func TestPlaybackInfoShortLabels(t *testing.T) {
 	}
 }
 
+// testChoiceID is the id streamChoice gives a fixture stream (no addon id),
+// for tests that name a version by its id.
+func testChoiceID(item uuid.UUID, s stremio.Stream) uuid.UUID {
+	return streamChoice(item, stremio.Ranked{Offer: stremio.Offer{Stream: s}, Info: stremio.Parse(s)}, 0).ID
+}
+
 // An addon's debrid link to a torrent file plays through blockbustr's own
-// account, the link kept as the fallback; its version keeps the link's id.
+// account, the link kept as the fallback; its version's id keys on the
+// torrent, not the (unstable) link.
 func TestStreamChoiceDebridLink(t *testing.T) {
 	item := uuid.New()
 	link := "https://torrentio.strem.fun/resolve/realdebrid/KEY/0123456789abcdef0123456789abcdef01234567/null/1/Show.S01E02.mkv"
@@ -1759,12 +1916,37 @@ func TestStreamChoiceDebridLink(t *testing.T) {
 		src.Via != provider.RealDebrid || src.Fallback != link {
 		t.Errorf("target %q reads as %+v", c.Target, src)
 	}
-	if c.ID != uuid.NewSHA1(item, []byte("url:"+link)) {
-		t.Error("the version's id changed")
+	if c.ID != uuid.NewSHA1(item, []byte("bt:0123456789abcdef0123456789abcdef01234567/-1")) {
+		t.Error("the version's id doesn't key on the torrent")
+	}
+	// A fresh link for the same torrent keeps the id.
+	s.URL = "https://torrentio.strem.fun/resolve/realdebrid/KEY/0123456789abcdef0123456789abcdef01234567/null/1/Show.S01E02.mkv?z=2"
+	if other := streamChoice(item, stremio.Ranked{Offer: stremio.Offer{Stream: s}, Info: stremio.Parse(s)}, 0); other.ID != c.ID {
+		t.Error("a new link for the same torrent changed the id")
 	}
 	// Without a file name it stays the link.
 	s.Hints.Filename = ""
-	if c := streamChoice(item, stremio.Ranked{Offer: stremio.Offer{Stream: s}, Info: stremio.Parse(s)}, 0); c.Target != link {
+	if c := streamChoice(item, stremio.Ranked{Offer: stremio.Offer{Stream: s}, Info: stremio.Parse(s)}, 0); c.Target != s.URL {
 		t.Errorf("no file name: target %q", c.Target)
+	}
+}
+
+// A plain-URL stream that names no torrent keeps its id when the addon hands
+// out a new URL for the same release: the id fingerprints the labels.
+func TestStreamChoiceReleaseFingerprint(t *testing.T) {
+	item, addon := uuid.New(), uuid.New()
+	mk := func(link, filename string) stremio.Ranked {
+		s := stremio.Stream{Name: "Addon\n1080p", URL: link, Title: "Movie.2026.1080p.WEB-DL-FLUX\n💾 4.5 GB",
+			Hints: stremio.StreamHints{Filename: filename}}
+		return stremio.Ranked{Offer: stremio.Offer{Stream: s, AddonID: addon}, Info: stremio.Parse(s)}
+	}
+	a := streamChoice(item, mk("https://cdn.example/a/one", "Movie.2026.1080p.WEB-DL-FLUX.mkv"), 0)
+	b := streamChoice(item, mk("https://cdn.example/b/two", "Movie.2026.1080p.WEB-DL-FLUX.mkv"), 0)
+	if a.ID != b.ID {
+		t.Errorf("a new URL changed the id: %s vs %s", a.ID, b.ID)
+	}
+	c := streamChoice(item, mk("https://cdn.example/c/three", "Movie.2026.2160p.WEB-DL-OTHER.mkv"), 0)
+	if c.ID == a.ID {
+		t.Error("a different release got the same id")
 	}
 }

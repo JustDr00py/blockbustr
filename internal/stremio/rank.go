@@ -506,3 +506,25 @@ func Rank(offers []Offer, p Prefs) []Ranked {
 	slices.SortStableFunc(out, func(a, b Ranked) int { return cmp.Compare(b.Score, a.Score) })
 	return out
 }
+
+// RankPool re-scores an already-collected pool for p without re-parsing: it
+// re-applies p's drops and score to each stream's Info and returns them best
+// first. A pool collected with profile-neutral prefs serves every user this
+// way (their policy caps and preferred languages decide order), so a
+// re-collection per play isn't needed and a picked version keeps its id.
+func RankPool(pool []Ranked, p Prefs) []Ranked {
+	out := make([]Ranked, 0, len(pool))
+	for _, r := range pool {
+		if !r.Stream.Playable() || p.Filter.Drops(r.Stream, r.Info) != "" {
+			continue
+		}
+		score, ok := Score(r.Info, p)
+		if !ok {
+			continue
+		}
+		r.Score = score
+		out = append(out, r)
+	}
+	slices.SortStableFunc(out, func(a, b Ranked) int { return cmp.Compare(b.Score, a.Score) })
+	return out
+}

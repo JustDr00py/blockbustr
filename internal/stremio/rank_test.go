@@ -237,6 +237,25 @@ func TestRankEmpty(t *testing.T) {
 	}
 }
 
+// RankPool re-scores an already-parsed pool for new prefs: a policy height
+// cap penalizes (but never drops) the taller version, reordering the two.
+func TestRankPoolRescores(t *testing.T) {
+	pool := []Ranked{
+		{Offer: Offer{Stream: Stream{URL: "u4k"}}, Info: Info{Height: 2160, Cached: true}},
+		{Offer: Offer{Stream: Stream{URL: "u1080"}}, Info: Info{Height: 1080, Cached: true}},
+	}
+	if got := RankPool(pool, Prefs{}); len(got) != 2 || got[0].Info.Height != 2160 {
+		t.Fatalf("uncapped pool order: %+v", got)
+	}
+	got := RankPool(pool, Prefs{MaxHeight: 1080})
+	if len(got) != 2 {
+		t.Fatalf("a height cap dropped a version: %d", len(got))
+	}
+	if got[0].Info.Height != 1080 {
+		t.Errorf("MaxHeight didn't reorder: first %dp", got[0].Info.Height)
+	}
+}
+
 // AIOStreams' formatter output (the user's own, 2026-10-08).
 func TestParseAIOStreamsFormatter(t *testing.T) {
 	s := Stream{
