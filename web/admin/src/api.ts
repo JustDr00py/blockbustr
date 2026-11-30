@@ -224,6 +224,7 @@ export interface Setting {
   Label: string;
   Help: string;
   Kind: "int" | "bool" | "string" | "list" | "duration" | "secret";
+  Section?: string; // starts a group of settings under this heading
   Value?: unknown;
   IsSet: boolean;
   Source: string;

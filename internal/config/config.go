@@ -103,7 +103,32 @@ type Streams struct {
 	// best first; 0 probes every ready one. A version a client picks is
 	// probed whatever its rank.
 	ProbeVersions int `yaml:"probe_versions"`
+	// Filters drop streams before they are ranked (internal/stremio
+	// filter.go).
+	Filters StreamFilters `yaml:"filters"`
 }
+
+// StreamFilters are the streams never offered, whatever their rank. A
+// release that doesn't say its size or seeders is never dropped for them.
+type StreamFilters struct {
+	ExcludeUncached    bool     `yaml:"exclude_uncached"`    // only what plays at once
+	ExcludeResolutions []string `yaml:"exclude_resolutions"` // FilterResolutions
+	ExcludeVisualTags  []string `yaml:"exclude_visual_tags"` // FilterVisualTags
+	ExcludeEncodes     []string `yaml:"exclude_encodes"`     // FilterEncodes
+	MinSizeMB          int      `yaml:"min_size_mb"`         // 0: no minimum
+	MaxSizeGB          int      `yaml:"max_size_gb"`         // 0: no maximum
+	MinSeeders         int      `yaml:"min_seeders"`         // uncached torrents only; 0: any
+	ExcludeLanguages   []string `yaml:"exclude_languages"`   // ISO 639-1: releases only in these
+	ExcludeKeywords    []string `yaml:"exclude_keywords"`    // whole words, any case ("HC", "3D")
+	ExcludeRegex       []string `yaml:"exclude_regex"`       // Go regular expressions on the raw labels
+}
+
+// The values stream filters accept.
+var (
+	FilterResolutions = []string{"2160p", "1080p", "720p", "576p", "480p", "unknown"}
+	FilterVisualTags  = []string{"hdr", "dv", "dv_only", "sdr", "3d"}
+	FilterEncodes     = []string{"hevc", "av1", "h264", "vp9", "unknown"}
+)
 
 // Library is one media library (DESIGN §6). Libraries are matched to the
 // database by name, so renaming one creates a new library.
@@ -497,6 +522,37 @@ func (c *Config) Validate() error {
 	for _, l := range c.Stremio.Streams.Languages {
 		if len(l) != 2 {
 			add("stremio.streams.languages must be ISO 639-1 codes (\"en\"), got %q", l)
+		}
+	}
+	f := c.Stremio.Streams.Filters
+	for _, l := range []struct {
+		key           string
+		values, valid []string
+	}{
+		{"exclude_resolutions", f.ExcludeResolutions, FilterResolutions},
+		{"exclude_visual_tags", f.ExcludeVisualTags, FilterVisualTags},
+		{"exclude_encodes", f.ExcludeEncodes, FilterEncodes},
+	} {
+		for _, v := range l.values {
+			if !slices.Contains(l.valid, strings.ToLower(v)) {
+				add("stremio.streams.filters.%s: %q is not one of %s", l.key, v, strings.Join(l.valid, ", "))
+			}
+		}
+	}
+	if f.MinSizeMB < 0 || f.MaxSizeGB < 0 || f.MinSeeders < 0 {
+		add("stremio.streams.filters: min_size_mb, max_size_gb and min_seeders can't be negative")
+	}
+	if f.MaxSizeGB > 0 && f.MinSizeMB > f.MaxSizeGB*1024 {
+		add("stremio.streams.filters: min_size_mb is above max_size_gb")
+	}
+	for _, l := range f.ExcludeLanguages {
+		if len(l) != 2 {
+			add("stremio.streams.filters.exclude_languages must be ISO 639-1 codes (\"hi\"), got %q", l)
+		}
+	}
+	for _, r := range f.ExcludeRegex {
+		if _, err := regexp.Compile(r); err != nil {
+			add("stremio.streams.filters.exclude_regex: %q: %v", r, err)
 		}
 	}
 	for _, l := range c.Stremio.Subtitles.Languages {

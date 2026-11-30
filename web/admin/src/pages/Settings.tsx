@@ -22,21 +22,40 @@ function parse(s: Setting, text: string): unknown {
   }
 }
 
+// sections groups settings into cards: a setting with a Section starts one.
+function sections(settings: Setting[]): { title?: string; settings: Setting[] }[] {
+  const out: { title?: string; settings: Setting[] }[] = [];
+  for (const s of settings) {
+    if (s.Section || out.length === 0) out.push({ title: s.Section, settings: [] });
+    out[out.length - 1].settings.push(s);
+  }
+  return out;
+}
+
 export default function Settings() {
   const { data, error, reload } = useLoad(load);
   return (
     <>
       <PageHeader title="Settings" />
       <ErrorNote error={error} />
-      <div className="card">
-        <p className="muted small">
-          Changes apply at once, without a restart. A setting that <code>config.yaml</code> or <code>deploy/.env</code> sets is
-          locked here: remove it there (and restart) to manage it on this page. Secrets are stored encrypted with
-          BLOCKBUSTR_SECRET_KEY and never shown again.
-        </p>
-        {/* keyed by value too, so a row starts over from what was saved */}
-        {data?.map((s) => <SettingRow key={`${s.Key}|${s.Source}|${JSON.stringify(s.Value)}|${s.IsSet}`} s={s} onSaved={reload} />)}
-      </div>
+      <p className="muted small">
+        Changes apply at once, without a restart. A setting that <code>config.yaml</code> or <code>deploy/.env</code> sets is
+        locked here: remove it there (and restart) to manage it on this page. Secrets are stored encrypted with
+        BLOCKBUSTR_SECRET_KEY and never shown again.
+      </p>
+      {sections(data ?? []).map((g) => (
+        <div className="card" key={g.settings[0].Key}>
+          {g.title && <h2>{g.title}</h2>}
+          {g.title === "Stream filters" && (
+            <p className="muted small">
+              Versions these match are never offered, whatever their rank. They apply to every user and client; a title
+              whose versions all match has none.
+            </p>
+          )}
+          {/* keyed by value too, so a row starts over from what was saved */}
+          {g.settings.map((s) => <SettingRow key={`${s.Key}|${s.Source}|${JSON.stringify(s.Value)}|${s.IsSet}`} s={s} onSaved={reload} />)}
+        </div>
+      ))}
     </>
   );
 }

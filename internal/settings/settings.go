@@ -56,12 +56,14 @@ type Field struct {
 	Label string
 	Help  string
 	Kind  string
-	ptr   func(*config.Config) any // the field in a Config
+	// Section, when set, starts a group of settings under that heading.
+	Section string
+	ptr     func(*config.Config) any // the field in a Config
 }
 
 // Fields are the settings, in the order the UI shows them.
 var Fields = []Field{
-	{Key: "server.timezone", Label: "Time zone", Kind: KindString,
+	{Key: "server.timezone", Label: "Time zone", Kind: KindString, Section: "General",
 		Help: "An IANA name such as UTC or Europe/Berlin. The Stats page's monthly proxy totals follow this zone's calendar months; changing it regroups the stored history.",
 		ptr:  func(c *config.Config) any { return &c.Server.Timezone }},
 	{Key: "stremio.redirect_hosts", Label: "Stream proxy hosts", Kind: KindList,
@@ -70,7 +72,7 @@ var Fields = []Field{
 	{Key: "metadata.tmdb_api_key", Label: "TMDB API key", Kind: KindSecret,
 		Help: "A TMDB v3 key, for posters, overviews and cast. Stored encrypted.",
 		ptr:  func(c *config.Config) any { return &c.Metadata.TMDBAPIKey }},
-	{Key: "stremio.streams.uhd_slots", Label: "4K versions offered", Kind: KindInt,
+	{Key: "stremio.streams.uhd_slots", Label: "4K versions offered", Kind: KindInt, Section: "Versions",
 		Help: "Versions at 2160p and up offered per title (0–10).",
 		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.UHDSlots }},
 	{Key: "stremio.streams.hd_slots", Label: "HD versions offered", Kind: KindInt,
@@ -88,19 +90,49 @@ var Fields = []Field{
 	{Key: "stremio.streams.deny_groups", Label: "Blocked release groups", Kind: KindList,
 		Help: "Release groups never offered.",
 		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.DenyGroups }},
-	{Key: "segments.chapters", Label: "Skip intros from chapters", Kind: KindBool,
+	{Key: "stremio.streams.filters.exclude_uncached", Label: "Exclude uncached", Kind: KindBool, Section: "Stream filters",
+		Help: "Only offer versions that play at once: cached on a debrid account (per the addon's marker or a check by your accounts), or a direct link not marked uncached. Real-Debrid can't be asked, so a torrent nothing marks cached there is dropped.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.ExcludeUncached }},
+	{Key: "stremio.streams.filters.exclude_resolutions", Label: "Excluded resolutions", Kind: KindList,
+		Help: "Any of " + strings.Join(config.FilterResolutions, ", ") + ".",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.ExcludeResolutions }},
+	{Key: "stremio.streams.filters.exclude_visual_tags", Label: "Excluded visual tags", Kind: KindList,
+		Help: "Any of hdr (HDR10, HDR10+), dv (any Dolby Vision), dv_only (Dolby Vision without an HDR10 base: purple and green on a display without it), sdr, 3d.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.ExcludeVisualTags }},
+	{Key: "stremio.streams.filters.exclude_encodes", Label: "Excluded video codecs", Kind: KindList,
+		Help: "Any of " + strings.Join(config.FilterEncodes, ", ") + ". Versions a client can't decode are already ranked lower; this drops them for everyone.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.ExcludeEncodes }},
+	{Key: "stremio.streams.filters.min_size_mb", Label: "Minimum size (MB)", Kind: KindInt,
+		Help: "Versions smaller than this are dropped (0 = no minimum). Versions that don't give a size are kept.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.MinSizeMB }},
+	{Key: "stremio.streams.filters.max_size_gb", Label: "Maximum size (GB)", Kind: KindInt,
+		Help: "Versions larger than this are dropped (0 = no maximum). A user's own size cap (Users page) applies on top.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.MaxSizeGB }},
+	{Key: "stremio.streams.filters.min_seeders", Label: "Minimum seeders", Kind: KindInt,
+		Help: "Uncached torrents with fewer seeders are dropped (0 = any): they would download slowly or never. Cached ones play whatever their seeders.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.MinSeeders }},
+	{Key: "stremio.streams.filters.exclude_languages", Label: "Excluded audio languages", Kind: KindList,
+		Help: "ISO 639-1 codes (hi, ru): versions whose audio is only in these are dropped. A release without language flags counts as English; a multi-audio one is kept.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.ExcludeLanguages }},
+	{Key: "stremio.streams.filters.exclude_keywords", Label: "Excluded keywords", Kind: KindList,
+		Help: "Words that drop a version when its name, details or file name contain them, in any case (HC, HDTS, Dubbed). Dots and underscores count as spaces.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.ExcludeKeywords }},
+	{Key: "stremio.streams.filters.exclude_regex", Label: "Excluded patterns", Kind: KindList,
+		Help: "Go regular expressions matched against the addon's raw labels; start one with (?i) to ignore case. Commas separate patterns here, so a pattern can't contain one.",
+		ptr:  func(c *config.Config) any { return &c.Stremio.Streams.Filters.ExcludeRegex }},
+	{Key: "segments.chapters", Label: "Skip intros from chapters", Kind: KindBool, Section: "Skip intros",
 		Help: "Tell players an episode's intro, credits, recap and preview from the chapter markers of the version being played (\"Opening\", \"Ending\"), for their Skip buttons.",
 		ptr:  func(c *config.Config) any { return &c.Segments.Chapters }},
 	{Key: "segments.aniskip", Label: "Skip intros from AniSkip", Kind: KindBool,
 		Help: "For anime whose version has no such chapters, ask api.aniskip.com for community skip times, used only when submitted against a file of the same length.",
 		ptr:  func(c *config.Config) any { return &c.Segments.AniSkip }},
-	{Key: "transcode.software", Label: "Allow CPU transcoding", Kind: KindBool,
+	{Key: "transcode.software", Label: "Allow CPU transcoding", Kind: KindBool, Section: "Transcoding",
 		Help: "Off: video is only transcoded on a hardware encoder (no software fallback, HDR tonemapping or subtitle burn-in); anything else plays as is or not at all.",
 		ptr:  func(c *config.Config) any { return &c.Transcode.Software }},
 	{Key: "transcode.max_sessions", Label: "Transcodes at once", Kind: KindInt,
 		Help: "Remuxes and transcodes running at the same time; one more is refused.",
 		ptr:  func(c *config.Config) any { return &c.Transcode.MaxSessions }},
-	{Key: "stremio.sync_interval", Label: "Catalog sync interval", Kind: KindDuration,
+	{Key: "stremio.sync_interval", Label: "Catalog sync interval", Kind: KindDuration, Section: "Catalogs",
 		Help: `How often enabled catalogs are synced ("6h", "30m"); "0s" only at start and on changes.`,
 		ptr:  func(c *config.Config) any { return &c.Stremio.SyncInterval }},
 	{Key: "stremio.catalog_pages", Label: "Catalog pages", Kind: KindInt,
@@ -337,6 +369,7 @@ func (s *Store) publish(cfg config.Config) {
 // View is a setting as the admin UI shows it.
 type View struct {
 	Key, Label, Help, Kind string
+	Section                string `json:",omitempty"` // starts a group of settings
 	// Value is the effective value (a duration as text); never a secret's.
 	Value json.RawMessage `json:",omitempty"`
 	// IsSet: a secret has a value.
@@ -358,7 +391,7 @@ func (s *Store) Views() []View {
 	cfg := s.Config()
 	out := make([]View, 0, len(Fields))
 	for _, f := range Fields {
-		v := View{Key: f.Key, Label: f.Label, Help: f.Help, Kind: f.Kind, Source: "default"}
+		v := View{Key: f.Key, Label: f.Label, Help: f.Help, Kind: f.Kind, Section: f.Section, Source: "default"}
 		switch src := s.Locked(f.Key); {
 		case src != "":
 			v.Source, v.Locked = src, true

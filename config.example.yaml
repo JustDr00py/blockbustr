@@ -63,6 +63,17 @@ stremio:                       # addons themselves are managed through /blockbus
     languages: []              # preferred audio, ISO 639-1 (e.g. [en, de])
     allow_groups: []           # release groups ranked higher
     deny_groups: []            # release groups never offered
+    filters:                   # versions never offered, whatever their rank (also on the Settings page)
+      exclude_uncached: false  # only versions that play at once
+      exclude_resolutions: []  # any of 2160p, 1080p, 720p, 576p, 480p, unknown
+      exclude_visual_tags: []  # any of hdr, dv, dv_only, sdr, 3d
+      exclude_encodes: []      # any of hevc, av1, h264, vp9, unknown
+      min_size_mb: 0           # 0 = no minimum; versions without a size are kept
+      max_size_gb: 0           # 0 = no maximum
+      min_seeders: 0           # uncached torrents only; 0 = any
+      exclude_languages: []    # ISO 639-1: versions whose audio is only in these (e.g. [hi])
+      exclude_keywords: []     # whole words, any case (e.g. [HC, Dubbed])
+      exclude_regex: []        # Go regular expressions on the addon's labels (e.g. ['(?i)\bhdts\b'])
   subtitles:                   # from subtitle addons (e.g. OpenSubtitles v3)
     languages: []              # ISO 639-1 (e.g. [en, fr]); empty = English
     per_language: 3            # tracks offered per language

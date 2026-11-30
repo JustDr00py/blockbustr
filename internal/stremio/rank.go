@@ -26,7 +26,11 @@ type Info struct {
 	Codec   string // "hevc", "av1", "h264", "vp9"
 	Size    int64  // bytes
 	Seeders int    // torrents only
-	Group   string // release group ("FLUX")
+	// SeedersKnown: the labels give a seeder count (Seeders 0 is then a
+	// dead torrent, not an unknown one).
+	SeedersKnown bool
+	ThreeD       bool   // a 3D release (SBS, OU)
+	Group        string // release group ("FLUX")
 	// BingeGroup is the addon's behaviorHints.bingeGroup: streams of a
 	// series' episodes that belong together (same addon, source, quality).
 	BingeGroup string
@@ -55,6 +59,7 @@ var (
 	reSeeders = regexp.MustCompile(`👤\s*(\d+)`)
 	reCam     = regexp.MustCompile(`(?i)\b(cam|camrip|hdcam|ts|hdts|telesync|tc|telecine|scr|screener|dvdscr)\b`)
 	reRemux   = regexp.MustCompile(`(?i)\bremux\b`)
+	re3D      = regexp.MustCompile(`(?i)\b(3d|h-?sbs|half-?sbs|half-?ou|h-?ou)\b`)
 	reMulti   = regexp.MustCompile(`(?i)\b(multi|dual audio|dual-audio)\b`)
 	// Audio, on the raw text: separators matter ("DDP5.1", "DTS-HD MA").
 	reAtmos    = regexp.MustCompile(`(?i)\batmos\b`)
@@ -124,7 +129,9 @@ func Parse(s Stream) Info {
 	}
 	if m := reSeeders.FindStringSubmatch(details); m != nil {
 		in.Seeders, _ = strconv.Atoi(m[1])
+		in.SeedersKnown = true
 	}
+	in.ThreeD = re3D.MatchString(words)
 	in.Group = releaseGroup(s.Hints.Filename, details)
 	in.BingeGroup = s.Hints.BingeGroup
 	in.Languages = languages(s.Name + "\n" + details)
@@ -329,6 +336,8 @@ type Prefs struct {
 	// Sticky is the release the user last watched an episode of this
 	// series in: later episodes prefer it. Zero for movies.
 	Sticky Release
+	// Filter drops what the admin never wants offered (filter.go).
+	Filter Filter
 }
 
 // Release names a series' release: the addon's binge group when it gives
@@ -484,6 +493,9 @@ func Rank(offers []Offer, p Prefs) []Ranked {
 		in.dropImplausibleSize(p.Runtime)
 		if o.Cached {
 			in.Cached, in.Debrid, in.Uncached = true, true, false
+		}
+		if p.Filter.Drops(o.Stream, in) != "" {
+			continue
 		}
 		score, ok := Score(in, p)
 		if !ok {

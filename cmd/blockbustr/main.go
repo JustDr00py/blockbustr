@@ -470,7 +470,9 @@ func loadProviders(ctx context.Context, q *sqlcdb.Queries, cfg config.Config, lo
 // checkDebridAccount logs whether the account accepts its key, so a revoked
 // or mistyped key shows at start rather than as failed playback.
 func checkDebridAccount(ctx context.Context, p provider.Provider, log *slog.Logger) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	// A reload from the Debrid page runs in its request, which ends before
+	// the check does.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	acct, err := p.AccountInfo(ctx)
 	switch {

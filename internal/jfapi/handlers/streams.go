@@ -587,6 +587,13 @@ func (a *api) pickStreams(ctx context.Context, it db.Item, prefs stremio.Prefs) 
 	}
 	cfg := a.live().Stremio.Streams
 	prefs.Languages, prefs.Allow, prefs.Deny = a.preferredLanguages(), cfg.AllowGroups, cfg.DenyGroups
+	// Validation compiled the expressions already; one that fails here
+	// leaves the filter off rather than the title without versions.
+	if f, ferr := stremio.NewFilter(cfg.Filters); ferr != nil {
+		a.Log.WarnContext(ctx, "stream filters not applied", "err", ferr)
+	} else {
+		prefs.Filter = f
+	}
 	if prefs.Runtime == 0 && it.RuntimeTicks != nil {
 		prefs.Runtime = time.Duration(*it.RuntimeTicks) * 100 // ticks are 100 ns
 	}

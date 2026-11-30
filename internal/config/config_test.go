@@ -122,6 +122,49 @@ func TestValidateReportsAllErrors(t *testing.T) {
 	}
 }
 
+func TestStreamFilters(t *testing.T) {
+	cfg, err := Load(writeConfig(t, `
+stremio:
+  streams:
+    filters:
+      exclude_uncached: true
+      exclude_resolutions: [480p, unknown]
+      exclude_visual_tags: [dv_only]
+      max_size_gb: 60
+      exclude_keywords: [HC]
+      exclude_regex: ['(?i)\bhdts\b']
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := cfg.Stremio.Streams.Filters; !f.ExcludeUncached || len(f.ExcludeResolutions) != 2 || f.MaxSizeGB != 60 || f.ExcludeRegex[0] != `(?i)\bhdts\b` {
+		t.Errorf("filters = %+v", f)
+	}
+
+	cfg = Defaults()
+	cfg.Stremio.Streams.Filters = StreamFilters{
+		ExcludeResolutions: []string{"1440p"}, ExcludeVisualTags: []string{"hdr10"}, ExcludeEncodes: []string{"x265"},
+		MinSizeMB: 2048, MaxSizeGB: 1, MinSeeders: -1, ExcludeLanguages: []string{"ita"}, ExcludeRegex: []string{"("},
+	}
+	err = cfg.Validate()
+	if err == nil {
+		t.Fatal("bad filters validated")
+	}
+	for _, want := range []string{"exclude_resolutions", "exclude_visual_tags", "exclude_encodes", "can't be negative",
+		"min_size_mb is above", "exclude_languages", "exclude_regex"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in %v", want, err)
+		}
+	}
+}
+
+// The example config documents every setting: it must load as it is.
+func TestExampleConfigLoads(t *testing.T) {
+	if _, err := Load("../../config.example.yaml"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPathsDerivedFromCache(t *testing.T) {
 	p := Paths{Cache: "/c"}
 	if p.TranscodeDir() != "/c/transcode" || p.ImagesDir() != "/c/images" {
