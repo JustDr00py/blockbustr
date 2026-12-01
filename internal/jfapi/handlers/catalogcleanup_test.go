@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/sysadmin/blockbustr/internal/stremio"
@@ -83,6 +84,18 @@ func TestCatalogCleanupLeftovers(t *testing.T) {
 	if n := catalogLibraryCount(t); n != 3 {
 		t.Fatalf("catalog libraries before: %d, want 3", n)
 	}
+	// A second copy of the played episode, in another library (a title
+	// that changed home kept its old episode rows), favourited: folded
+	// into the played one, history merged, instead of the move into one
+	// library breaking items_library_path_key (2026-12-01, prod).
+	const ep1 = "stremio:series:tt0944947:1:1"
+	execSQL(t, `INSERT INTO items (library_id, parent_id, top_parent_id, type, name, sort_name, source_kind, path, stremio_ref)
+		SELECT (SELECT l.id FROM libraries l WHERE l.kind = 'stremio' AND l.id <> e.library_id LIMIT 1),
+		       e.parent_id, e.top_parent_id, 'Episode', e.name, e.sort_name, 'stremio', e.path, e.stremio_ref
+		FROM items e WHERE e.path = $1`, ep1)
+	execSQL(t, `INSERT INTO user_data (user_id, item_id, is_favorite)
+		SELECT (SELECT user_id FROM user_data LIMIT 1), id, true
+		FROM items WHERE path = $1 AND replace(id::text, '-', '') <> $2`, ep1, ids["Winter Is Coming"])
 
 	// A sync running meanwhile doesn't lock the cleanup out: it waits for
 	// the catalog being written, not the whole sync.
@@ -126,15 +139,22 @@ func TestCatalogCleanupLeftovers(t *testing.T) {
 	if !fav.UserData.IsFavorite {
 		t.Error("The Matrix Reloaded lost its favourite")
 	}
-	var ep struct{ UserData struct{ Played bool } }
+	var ep struct {
+		UserData struct{ Played, IsFavorite bool }
+	}
 	getJSON(t, sf.h, "/Items/"+ids["Winter Is Coming"], &ep)
-	if !ep.UserData.Played {
-		t.Error("Winter Is Coming lost its played state")
+	if !ep.UserData.Played || !ep.UserData.IsFavorite {
+		t.Errorf("Winter Is Coming: %+v, want played (its own) and favourite (its copy's)", ep.UserData)
+	}
+	var copies int
+	if err := testPool.QueryRow(t.Context(), `SELECT count(*) FROM items WHERE path = $1`, ep1).Scan(&copies); err != nil || copies != 1 {
+		t.Errorf("copies of the episode: %d (%v), want 1", copies, err)
 	}
 	var favs struct{ Items []viewItem }
 	getJSON(t, sf.h, "/Items?Recursive=true&Filters=IsFavorite", &favs)
-	if itemNames(favs.Items) != "The Matrix Reloaded" {
-		t.Errorf("favourites: %s", itemNames(favs.Items))
+	// The episode's favourite came from its folded copy.
+	if got := itemNames(favs.Items); !strings.Contains(got, "The Matrix Reloaded") || !strings.Contains(got, "Winter Is Coming") || len(favs.Items) != 2 {
+		t.Errorf("favourites: %s", got)
 	}
 	if rec := call(t, sf.h, "GET", "/Items/"+ids["The Matrix Resurrections"], admin, ""); rec.Code != 404 {
 		t.Errorf("unwatched title kept: %d", rec.Code)

@@ -18,6 +18,24 @@ import (
 // switching addons keeps titles and watch history; what's left behind is
 // the removed catalogs' libraries, switched off but kept in case the
 // catalog comes back (AdoptStremioLibrary). CleanupLeftovers deletes them;
+// foldDuplicateEpisodes leaves one episode per path among titles' episodes
+// bound for the same library, the others' user data merged into it
+// (DuplicateEpisodesOfTitles), so moving them home can't collide.
+func foldDuplicateEpisodes(ctx context.Context, q *db.Queries, titles []uuid.UUID) error {
+	dups, err := q.DuplicateEpisodesOfTitles(ctx, titles)
+	if err != nil || len(dups) == 0 {
+		return err
+	}
+	losers, winners := make([]uuid.UUID, len(dups)), make([]uuid.UUID, len(dups))
+	for i, d := range dups {
+		losers[i], winners[i] = d.Loser, d.Winner
+	}
+	if err := q.MergeUserDataInto(ctx, db.MergeUserDataIntoParams{Losers: losers, Winners: winners}); err != nil {
+		return err
+	}
+	return q.DeleteItemsByID(ctx, losers)
+}
+
 // ResetCatalogs deletes every catalog library. Users, devices, addons,
 // debrid accounts, settings and stats are never touched.
 
@@ -74,10 +92,15 @@ func (s *Syncer) CleanupLeftovers(ctx context.Context, dryRun bool) (Cleanup, er
 		if err := q.RefreshTitlesLibraryIDs(ctx, titles); err != nil {
 			return err
 		}
-		if err := q.SyncTitlesDescendants(ctx, titles); err != nil {
+		// What goes is known now; the rest moves episodes and deletes
+		// (~30 s for 200k items), which a preview needn't wait for.
+		if out.Titles, err = q.CountTitlesHomedIn(ctx, libs); err != nil || dryRun {
 			return err
 		}
-		if out.Titles, err = q.CountTitlesHomedIn(ctx, libs); err != nil {
+		if err := foldDuplicateEpisodes(ctx, q, titles); err != nil {
+			return err
+		}
+		if err := q.SyncTitlesDescendants(ctx, titles); err != nil {
 			return err
 		}
 		return q.DeleteLibrariesByID(ctx, libs)
@@ -114,7 +137,7 @@ func (s *Syncer) ResetCatalogs(ctx context.Context, dryRun bool) (Cleanup, error
 		if out.Titles, err = q.CountTitlesHomedIn(ctx, libs); err != nil {
 			return err
 		}
-		if out.History, err = q.CountUserHistoryIn(ctx, libs); err != nil {
+		if out.History, err = q.CountUserHistoryIn(ctx, libs); err != nil || dryRun {
 			return err
 		}
 		return q.DeleteLibrariesByID(ctx, libs)
@@ -136,8 +159,21 @@ const lockWait = 2 * time.Minute
 
 // exclusive runs fn in a transaction while no catalog's library is being
 // written (a running sync pauses before its next catalog), rolled back if
-// dryRun.
+// dryRun. A dry run doesn't wait for the sync: it changes nothing, and a
+// preview shouldn't hang behind a long catalog.
 func (s *Syncer) exclusive(ctx context.Context, fn func(*db.Queries) error, dryRun bool) error {
+	if dryRun {
+		err := pgx.BeginFunc(ctx, s.Registry.Pool, func(tx pgx.Tx) error {
+			if err := fn(db.New(tx)); err != nil {
+				return err
+			}
+			return errDryRun
+		})
+		if errors.Is(err, errDryRun) {
+			return nil
+		}
+		return err
+	}
 	wait, cancel := context.WithTimeout(ctx, lockWait)
 	err := s.lock(wait)
 	cancel()
@@ -148,17 +184,5 @@ func (s *Syncer) exclusive(ctx context.Context, fn func(*db.Queries) error, dryR
 		return ErrSyncRunning
 	}
 	defer s.unlock()
-	err = pgx.BeginFunc(ctx, s.Registry.Pool, func(tx pgx.Tx) error {
-		if err := fn(db.New(tx)); err != nil {
-			return err
-		}
-		if dryRun {
-			return errDryRun
-		}
-		return nil
-	})
-	if errors.Is(err, errDryRun) {
-		return nil
-	}
-	return err
+	return pgx.BeginFunc(ctx, s.Registry.Pool, func(tx pgx.Tx) error { return fn(db.New(tx)) })
 }

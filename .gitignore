@@ -18,3 +18,6 @@ scripts/capture/scrub.local.txt
 
 # ZCode agent session artifacts
 /.zcode/
+
+# Database dumps (backup.sh, restore.sh) kept beside the checkout
+/backups/
