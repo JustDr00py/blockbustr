@@ -712,7 +712,7 @@ func (a *api) runPrefetch(ctx context.Context, it db.Item, pf *prefetch, lock *c
 		a.itemUpdated(ctx, it.ID) // a details answer may have gone out without them
 	}
 	// Tracks ready by the time it's played; then tell the clients again.
-	<-a.probeChoices(ctx, it.ID, set.Choices, 0)
+	<-a.probeChoices(ctx, it.ID, set.Choices, 0, uuid.Nil) // ahead of play
 	a.itemUpdated(ctx, it.ID)
 }
 

@@ -25,7 +25,11 @@ import (
 // audio releases often start with another), and PlaybackInfo decides
 // direct play or transcode like for any probed source. Only choices that
 // are ready are probed ahead of play: resolving one still downloading (or a
-// torrent) would start a debrid download.
+// torrent) would start a debrid download. Nor is an addon's debrid link
+// played through blockbustr's own account (resolve.DebridMagnet) until it
+// plays: resolving it adds the torrent to the account, and probing every
+// version of every title opened added so many that TorBox put the account
+// in a download cooldown (2026-12-01).
 
 // ChoiceProber probes a resolved stream (media.Prober).
 type ChoiceProber interface {
@@ -167,23 +171,16 @@ func (a *api) loadChoiceProbes(ctx context.Context, choices []StreamChoice) map[
 // best-ranked first (it takes a slot first), and waits up to wait for them
 // (0: doesn't wait). Only the first stremio.streams.probe_versions ready
 // choices are probed (0: all), probed or not; callers put a choice the
-// client picked first. The channel closes when every probe it started
-// ended.
-func (a *api) probeChoices(ctx context.Context, item uuid.UUID, choices []StreamChoice, wait time.Duration) <-chan struct{} {
+// client picked first. playing is the choice about to play (uuid.Nil:
+// none), the only one probed that adds a torrent to an account. The
+// channel closes when every probe it started ended.
+func (a *api) probeChoices(ctx context.Context, item uuid.UUID, choices []StreamChoice, wait time.Duration, playing uuid.UUID) <-chan struct{} {
 	done := make(chan struct{})
 	if a.ChoiceProber == nil || a.Resolver == nil || a.Cache == nil || a.Queries == nil {
 		close(done)
 		return done
 	}
-	var ready []StreamChoice
-	for _, c := range choices {
-		// A bare torrent isn't probed ahead: that would add it to an
-		// account. An addon's debrid link played through the account
-		// (resolve.DebridMagnet) is, as it was when its link was followed.
-		if c.Ready && (!strings.HasPrefix(c.Target, "magnet:") || resolve.FromURL(c.Target).Fallback != "") {
-			ready = append(ready, c)
-		}
-	}
+	ready := probeCandidates(choices, playing)
 	if n := a.live().Stremio.Streams.ProbeVersions; n > 0 && len(ready) > n {
 		ready = ready[:n]
 	}
@@ -515,4 +512,24 @@ func (a *api) preferredAudio() string {
 		return subtitleLanguage(l[0])
 	}
 	return ""
+}
+
+// probeCandidates are the choices probeChoices may probe, in order: ready
+// ones, except those that would add a torrent to an account unless it's
+// the one playing.
+func probeCandidates(choices []StreamChoice, playing uuid.UUID) []StreamChoice {
+	var out []StreamChoice
+	for _, c := range choices {
+		if c.Ready && (!addsTorrent(c) || c.ID == playing) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// addsTorrent reports whether resolving c adds a torrent to a debrid
+// account: a bare torrent, or an addon's debrid link played through
+// blockbustr's own account (resolve.DebridMagnet).
+func addsTorrent(c StreamChoice) bool {
+	return strings.HasPrefix(c.Target, "magnet:")
 }

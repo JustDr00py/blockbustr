@@ -466,7 +466,14 @@ func (a *api) offerStreams(r *http.Request, b *itemBatch, it db.Item, want *stri
 	// Probe the ready choices (waiting a little): their tracks let the
 	// client switch audio, and start in the preferred language. The one
 	// the client asked for goes first, so a probe limit never skips it.
-	a.probeChoices(r.Context(), it.ID, pickedFirst(choices, want), probeWait)
+	// The first is the one that plays (the pick, else the best): it's
+	// resolved to play anyway, so it's probed even if that adds a torrent.
+	ordered := pickedFirst(choices, want)
+	playing := uuid.Nil
+	if len(ordered) > 0 {
+		playing = ordered[0].ID
+	}
+	a.probeChoices(r.Context(), it.ID, ordered, probeWait, playing)
 	rows, streams := choiceSources(it, choices, subs)
 	applyProbes(rows, streams, a.loadChoiceProbes(r.Context(), choices), a.preferredAudio())
 	for id, st := range streams {

@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/sysadmin/blockbustr/internal/provider"
 	"github.com/sysadmin/blockbustr/internal/resolve"
 	"github.com/sysadmin/blockbustr/internal/store/pg/db"
 	"github.com/sysadmin/blockbustr/internal/testutil"
@@ -133,7 +135,7 @@ func TestChoiceProbesKept(t *testing.T) {
 	if !ok || len(p.Streams) != 4 {
 		t.Fatalf("after Redis emptied: probe %+v, %v; want its 4 tracks", p, ok)
 	}
-	<-b.probeChoices(t.Context(), it.ID, []StreamChoice{c}, 0)
+	<-b.probeChoices(t.Context(), it.ID, []StreamChoice{c}, 0, uuid.Nil)
 	if n := pr.calls.Load(); n != 1 {
 		t.Errorf("probed %d times after Redis emptied, want 1", n)
 	}
@@ -156,5 +158,31 @@ func TestChoiceProbesKept(t *testing.T) {
 	execSQL(t, `DELETE FROM items WHERE id = $1`, it.ID)
 	if _, ok := b.loadChoiceProbes(t.Context(), []StreamChoice{c})[c.ID]; ok {
 		t.Error("a deleted title's probe is still there")
+	}
+}
+
+// Versions whose resolve adds a torrent to a debrid account (an addon's
+// debrid link played through blockbustr's account, a bare torrent) aren't
+// probed ahead of play: opening titles added so many that TorBox put the
+// account in a cooldown. The one playing is probed.
+func TestProbeCandidatesSkipTorrentAdds(t *testing.T) {
+	direct := StreamChoice{ID: uuid.New(), Target: "https://cdn.example/a.mkv", Ready: true}
+	viaAccount := StreamChoice{ID: uuid.New(), Target: resolve.DebridMagnet(strings.Repeat("a", 40), 0, "a.mkv", provider.TorBox, "https://addon.example/resolve/x"), Ready: true}
+	bare := StreamChoice{ID: uuid.New(), Target: resolve.Magnet(strings.Repeat("b", 40), 0, "b.mkv"), Ready: true}
+	notReady := StreamChoice{ID: uuid.New(), Target: "https://cdn.example/b.mkv"}
+	all := []StreamChoice{direct, viaAccount, bare, notReady}
+
+	ids := func(cs []StreamChoice) []uuid.UUID {
+		var out []uuid.UUID
+		for _, c := range cs {
+			out = append(out, c.ID)
+		}
+		return out
+	}
+	if got := ids(probeCandidates(all, uuid.Nil)); !slices.Equal(got, []uuid.UUID{direct.ID}) {
+		t.Errorf("ahead of play: %v, want only the direct link", got)
+	}
+	if got := ids(probeCandidates(all, viaAccount.ID)); !slices.Equal(got, []uuid.UUID{direct.ID, viaAccount.ID}) {
+		t.Errorf("playing the account's link: %v, want it and the direct link", got)
 	}
 }
