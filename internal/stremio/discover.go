@@ -390,6 +390,13 @@ func (d *Discover) EnsureEpisodes(ctx context.Context, series db.Item) error {
 	if !ok {
 		return nil
 	}
+	// A title kept from a catalog that listed it by a TMDB id
+	// ("tmdb:2190", AIOStreams) has no addon meta for that id once the
+	// catalog is gone; its IMDb id is what Cinemeta and most addons serve
+	// (as the catalog sync asks, catalogWriter.episodes).
+	if imdb := imdbOf(series.ProviderIds); imdb != "" {
+		id = imdb
+	}
 	key := cache.Key("discover:eps:" + series.ID.String())
 	if d.Cache != nil {
 		var done bool
@@ -481,4 +488,13 @@ func (d *Discover) cleanup(ctx context.Context, retention time.Duration) {
 	case n > 0:
 		d.Log.Info("discover titles cleaned up", "titles", n)
 	}
+}
+
+// imdbOf is the IMDb id in an item's provider ids ("tt…"), or "".
+func imdbOf(providerIDs []byte) string {
+	var p struct{ Imdb string }
+	if json.Unmarshal(providerIDs, &p) != nil || !strings.HasPrefix(p.Imdb, "tt") {
+		return ""
+	}
+	return p.Imdb
 }

@@ -10,8 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/sysadmin/blockbustr/internal/jfapi/dto"
 	"github.com/sysadmin/blockbustr/internal/metadata/tmdb"
+	"github.com/sysadmin/blockbustr/internal/store/pg/db"
 	"github.com/sysadmin/blockbustr/internal/stremio"
 	"github.com/sysadmin/blockbustr/internal/testutil"
 )
@@ -295,5 +298,52 @@ func TestSearchTMDBFirst(t *testing.T) {
 	}
 	if lookups.Load() != n {
 		t.Errorf("lookups repeated: %d", lookups.Load()-n)
+	}
+}
+
+// A watched title the catalog cleanup kept in the discover library may be
+// stored under the TMDB id its catalog listed ("tmdb:1399", AIOStreams):
+// opening it asks addons by its IMDb id, which they serve, so its
+// episodes (flagged missing from the catalog) come back (2026-12-01:
+// South Park had 370 episodes, none shown).
+func TestDiscoverEpisodesByIMDbID(t *testing.T) {
+	var disc *stremio.Discover
+	newSyncFixture(t, func(d *Deps) {
+		disc = &stremio.Discover{Registry: d.Addons, Cache: d.Cache, Log: testutil.Discard(), Timeout: 5 * time.Second}
+		d.RemoteSearch = disc
+	})
+	q := db.New(testPool)
+	lib, err := q.EnsureDiscoverLibrary(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var series uuid.UUID
+	if err := testPool.QueryRow(t.Context(), `INSERT INTO items (library_id, type, name, sort_name, source_kind, path, stremio_ref, canonical_key, provider_ids)
+		VALUES ($1, 'Series', 'Game of Thrones', 'game of thrones', 'stremio', 'stremio:series:tmdb:1399',
+		        '{"type":"series","id":"tmdb:1399"}', 'series:tt0944947', '{"Imdb":"tt0944947","Tmdb":"1399"}')
+		RETURNING id`, lib.ID).Scan(&series); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, `WITH s AS (
+		INSERT INTO items (library_id, parent_id, type, name, sort_name, source_kind, index_number)
+		VALUES ($1, $2, 'Season', 'Season 1', '0001', 'virtual', 1) RETURNING id)
+		INSERT INTO items (library_id, parent_id, type, name, sort_name, source_kind, path, stremio_ref,
+		                   index_number, parent_index_number, is_missing, missing_since)
+		SELECT $1, s.id, 'Episode', 'Winter Is Coming', '0001', 'stremio', 'stremio:series:tt0944947:1:1',
+		       '{"type":"series","id":"tt0944947:1:1"}', 1, 1, true, now() - interval '3 days' FROM s`, lib.ID, series)
+
+	it, err := q.GetItem(t.Context(), series)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := disc.EnsureEpisodes(t.Context(), it); err != nil {
+		t.Fatal(err)
+	}
+	var missing bool
+	if err := testPool.QueryRow(t.Context(), `SELECT missing_since IS NOT NULL FROM items WHERE path = 'stremio:series:tt0944947:1:1' AND library_id = $1`, lib.ID).Scan(&missing); err != nil {
+		t.Fatal(err)
+	}
+	if missing {
+		t.Error("the episode is still missing: episodes weren't fetched by the IMDb id")
 	}
 }
