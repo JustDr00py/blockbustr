@@ -59,12 +59,15 @@ export RCLONE_CONFIG_B2_TYPE=b2 RCLONE_CONFIG_B2_ACCOUNT="$B2_ACCOUNT_ID" RCLONE
 # hard_delete: rclone delete removes the files rather than hiding them, so
 # pruned dumps stop costing storage without a bucket lifecycle rule.
 export RCLONE_CONFIG_B2_HARD_DELETE=true
+# No config file: skips rclone's "rclone.conf not found" notice on every run,
+# and a host rclone.conf can't change what the remote means.
+export RCLONE_CONFIG=/dev/null
 rclone_() { # args, with $BACKUP_DIR at /data
 	if [ "${RCLONE:-}" = host ]; then
 		(cd "$BACKUP_DIR" && rclone "$@")
 	else
 		"$ENGINE" run --rm --security-opt label=disable -v "$BACKUP_DIR:/data" -w /data \
-			-e RCLONE_CONFIG_B2_TYPE -e RCLONE_CONFIG_B2_ACCOUNT -e RCLONE_CONFIG_B2_KEY -e RCLONE_CONFIG_B2_HARD_DELETE \
+			-e RCLONE_CONFIG_B2_TYPE -e RCLONE_CONFIG_B2_ACCOUNT -e RCLONE_CONFIG_B2_KEY -e RCLONE_CONFIG_B2_HARD_DELETE -e RCLONE_CONFIG \
 			docker.io/rclone/rclone:1 "$@"
 	fi
 }
