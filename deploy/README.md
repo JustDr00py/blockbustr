@@ -37,7 +37,7 @@ Running compose from elsewhere, pass the file: `docker compose --env-file deploy
 Postgres holds everything that matters: libraries, items, users, tokens, watch state, addons and debrid accounts. Redis has no persistence and is rebuilt from Postgres (a test empties it and checks that clients see exactly the same answers: `TestRedisRebuildFromPostgres`). The cache directory (`deploy/data/cache`: images, subtitles, transcode segments) is downloaded or generated again on demand.
 
 Back up three things:
-1. **The database**, with `deploy/backup.sh`. It runs `pg_dump --format=custom` inside the Postgres container and keeps the newest `KEEP` dumps (default 14) in `BACKUP_DIR` (default `deploy/backups/`, gitignored).
+1. **The database**, with `deploy/backup.sh`. It runs `pg_dump --format=custom` inside the Postgres container and keeps the newest `KEEP` dumps (default 7, a week of nightly dumps) in `BACKUP_DIR` (default `deploy/backups/`, gitignored).
 2. **`deploy/.env`**, and above all `BLOCKBUSTR_SECRET_KEY`. Addon URLs and debrid API keys are sealed with it in the database, so a restored database without the same key can't use them; they have to be entered again. Keep a copy somewhere other than the backups.
 3. **`deploy/data/config/config.yaml`**, if you edited it.
 
@@ -75,7 +75,33 @@ systemctl --user daemon-reload && systemctl --user enable --now blockbustr-backu
 loginctl enable-linger "$USER"     # run user timers while you're logged out
 ```
 
-With docker, a root crontab line does the same: `30 3 * * * /path/to/blockbustr/deploy/backup.sh`.
+With docker, a crontab line does the same (rootless docker: your own crontab, with `DOCKER_HOST=unix:///run/user/<uid>/docker.sock` set at the top):
+
+```
+30 3 * * * /path/to/blockbustr/deploy/backup.sh >>/path/to/blockbustr/deploy/backups/backup.log 2>&1
+```
+
+**Offsite copies on Backblaze B2.** Create a private bucket and an application key limited to it (B2 web UI: *Application Keys → Add a New Application Key*, read and write), then add to `deploy/.env`:
+
+```bash
+B2_BUCKET=my-blockbustr-backups
+B2_ACCOUNT_ID=<keyID>              # the application key's keyID
+B2_APPLICATION_KEY=<applicationKey>
+# B2_PATH=blockbustr               # folder in the bucket
+# B2_KEEP_DAYS=7                   # delete remote dumps older than this; 0 keeps all
+```
+
+Every `backup.sh` run then uploads its new dump to `b2:<bucket>/<B2_PATH>/` and deletes remote dumps older than `B2_KEEP_DAYS`. The upload runs in a throwaway `rclone/rclone` container, so the server needs nothing installed and no root (`RCLONE=host` uses an rclone on the host instead). A failed upload makes the run fail, so the timer or cron shows it, but the local dump is kept. Don't put `deploy/.env` in the same bucket: it holds `BLOCKBUSTR_SECRET_KEY` and the B2 key itself.
+
+To restore on a new server from B2, fetch a dump into `deploy/backups/` and run `restore.sh` on it:
+
+```bash
+cd deploy && set -a && . ./.env && set +a
+docker run --rm -v "$PWD/backups:/data" -e RCLONE_CONFIG_B2_TYPE=b2 \
+  -e RCLONE_CONFIG_B2_ACCOUNT="$B2_ACCOUNT_ID" -e RCLONE_CONFIG_B2_KEY="$B2_APPLICATION_KEY" \
+  docker.io/rclone/rclone:1 copy "b2:$B2_BUCKET/${B2_PATH:-blockbustr}" /data --max-age 2d
+./restore.sh
+```
 
 **Restore** with `deploy/restore.sh` (podman or docker, run on the server):
 
