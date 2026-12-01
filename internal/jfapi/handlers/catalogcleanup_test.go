@@ -2,9 +2,11 @@ package handlers
 
 import (
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sysadmin/blockbustr/internal/stremio"
 )
@@ -63,6 +65,33 @@ func cleanupCall(t *testing.T, sf *syncFixture, method, path, admin, body string
 	return c
 }
 
+// runCatalogJob starts the cleanup or reset at path (POST: 202) and waits
+// for the background job, returning what it did.
+func runCatalogJob(t *testing.T, sf *syncFixture, path, admin, body string) stremio.Cleanup {
+	t.Helper()
+	if rec := call(t, sf.h, "POST", path, admin, body); rec.Code != http.StatusAccepted {
+		t.Fatalf("POST %s: %d %s", path, rec.Code, rec.Body)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var st catalogJobStatus
+		rec := call(t, sf.h, "GET", "/blockbustr/libraries/cleanup/status", admin, "")
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+		if !st.Running {
+			if st.Error != "" || st.Result == nil {
+				t.Fatalf("job %s: error %q, result %v", st.Kind, st.Error, st.Result)
+			}
+			return *st.Result
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("job still running after 30 s")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func catalogLibraryCount(t *testing.T) int {
 	t.Helper()
 	var n int
@@ -115,7 +144,7 @@ func TestCatalogCleanupLeftovers(t *testing.T) {
 		t.Fatalf("catalog libraries after the preview: %d, want 3", n)
 	}
 
-	if got := cleanupCall(t, sf, "POST", "/blockbustr/libraries/cleanup", admin, ""); !slices.Equal(got.Libraries, want.Libraries) || got.Titles != want.Titles || got.Kept != want.Kept {
+	if got := runCatalogJob(t, sf, "/blockbustr/libraries/cleanup", admin, ""); !slices.Equal(got.Libraries, want.Libraries) || got.Titles != want.Titles || got.Kept != want.Kept {
 		t.Errorf("cleanup: %+v, want %+v", got, want)
 	}
 	if n := catalogLibraryCount(t); n != 1 {
@@ -179,8 +208,8 @@ func TestCatalogReset(t *testing.T) {
 	if rec := call(t, sf.h, "POST", "/blockbustr/libraries/reset", admin, `{}`); rec.Code != 400 {
 		t.Errorf("reset without confirming: %d", rec.Code)
 	}
-	if rec := call(t, sf.h, "POST", "/blockbustr/libraries/reset", admin, `{"Confirm":"DELETE CATALOGS"}`); rec.Code != 200 {
-		t.Fatalf("reset: %d %s", rec.Code, rec.Body)
+	if got := runCatalogJob(t, sf, "/blockbustr/libraries/reset", admin, `{"Confirm":"DELETE CATALOGS"}`); got.Titles != 4 || got.History != 2 {
+		t.Errorf("reset: %+v, want 4 titles, 2 history", got)
 	}
 	if n := catalogLibraryCount(t); n != 0 {
 		t.Errorf("catalog libraries after the reset: %d", n)

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { api, type AdminLibrary, type CatalogCleanup } from "../api";
+import { useEffect, useState } from "react";
+import { api, type AdminLibrary, type CatalogCleanup, type CatalogJob } from "../api";
 import { ErrorNote, PageHeader, Toggle, useAction, useLoad } from "../ui";
 
 const load = () => api<AdminLibrary[]>("GET", "/blockbustr/libraries");
@@ -127,29 +127,58 @@ function CatalogCleanupCard({ onChanged }: { onChanged: () => void }) {
   let result: CatalogCleanup;
   const keep = (p: Promise<CatalogCleanup>) => p.then((r) => (result = r));
 
-  const removeLeftovers = () =>
-    act.run(
-      () => keep(api<CatalogCleanup>("POST", "/blockbustr/libraries/cleanup")),
+  // The cleanup and reset run on the server in the background (minutes on a
+  // large library, longer than a proxy waits): start one, then poll.
+  const [job, setJob] = useState<CatalogJob>();
+  const describe = (j: CatalogJob) => {
+    const r = j.Result;
+    if (j.Error) return `The ${j.Kind} failed: ${j.Error}`;
+    if (!r) return "";
+    return j.Kind === "reset"
+      ? `Reset: deleted ${plural(r.Libraries.length, "library", "libraries")}, ${plural(r.Titles, "title")} and ${plural(r.History, "watch-history entry", "watch-history entries")}. Catalog sync started.`
+      : `Removed ${plural(r.Libraries.length, "library", "libraries")} and ${plural(r.Titles, "title")}; kept ${plural(r.Kept, "watched title")}.`;
+  };
+  useEffect(() => {
+    // A job started earlier (another tab, a reload) is picked up too.
+    void api<CatalogJob>("GET", "/blockbustr/libraries/cleanup/status").then((j) => j.Running && setJob(j)).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!job?.Running) return;
+    const t = setInterval(() => {
+      void api<CatalogJob>("GET", "/blockbustr/libraries/cleanup/status")
+        .then((j) => {
+          setJob(j);
+          if (!j.Running) {
+            setNote(describe(j));
+            leftovers.reload();
+            onChanged();
+          }
+        })
+        .catch(() => {}); // a missed poll is retried
+    }, 3000);
+    return () => clearInterval(t);
+  }, [job?.Running]);
+
+  const start = (path: string, body?: unknown) => {
+    let started: CatalogJob;
+    return act.run(
+      () => api<CatalogJob>("POST", path, body).then((j) => (started = j)),
       () => {
-        const r = result;
-        setNote(`Removed ${plural(r.Libraries.length, "library", "libraries")} and ${plural(r.Titles, "title")}; kept ${plural(r.Kept, "watched title")}.`);
-        leftovers.reload();
-        onChanged();
+        setNote(undefined);
+        setJob(started);
       },
     );
+  };
+  const removeLeftovers = () => start("/blockbustr/libraries/cleanup");
   const previewReset = () => act.run(() => keep(api<CatalogCleanup>("GET", "/blockbustr/libraries/reset")), () => setReset(result));
   const doReset = () =>
-    act.run(
-      () => keep(api<CatalogCleanup>("POST", "/blockbustr/libraries/reset", { Confirm: confirm })),
-      () => {
-        const r = result;
-        setNote(`Reset: deleted ${plural(r.Libraries.length, "library", "libraries")}, ${plural(r.Titles, "title")} and ${plural(r.History, "watch-history entry", "watch-history entries")}. Catalog sync started.`);
+    start("/blockbustr/libraries/reset", { Confirm: confirm }).then((ok) => {
+      if (ok) {
         setReset(undefined);
         setConfirm("");
-        leftovers.reload();
-        onChanged();
-      },
-    );
+      }
+    });
+  const running = !!job?.Running;
 
   const l = leftovers.data;
   return (
@@ -157,6 +186,12 @@ function CatalogCleanupCard({ onChanged }: { onChanged: () => void }) {
       <h3>Clean up catalogs</h3>
       <ErrorNote error={leftovers.error ?? act.error} />
       {note && <p className="muted">{note}</p>}
+      {running && (
+        <p>
+          <strong>{job?.Kind === "reset" ? "Resetting catalogs" : "Removing leftovers"}…</strong>{" "}
+          <span className="muted small">This runs on the server and can take a few minutes; you can leave this page.</span>
+        </p>
+      )}
 
       <h4>Leftover libraries</h4>
       <p className="muted small">
@@ -176,7 +211,7 @@ function CatalogCleanupCard({ onChanged }: { onChanged: () => void }) {
               keeps {plural(l.Kept, "watched title")}.
             </p>
             <button
-              disabled={act.busy}
+              disabled={act.busy || running}
               onClick={() => window.confirm(`Remove ${plural(l.Libraries.length, "leftover library", "leftover libraries")}?`) && removeLeftovers()}
             >
               Remove leftovers
@@ -191,7 +226,7 @@ function CatalogCleanupCard({ onChanged }: { onChanged: () => void }) {
         stats stay. Back up first (<code>deploy/backup.sh</code>).
       </p>
       {!reset ? (
-        <button className="danger" disabled={act.busy} onClick={() => void previewReset()}>Preview reset…</button>
+        <button className="danger" disabled={act.busy || running} onClick={() => void previewReset()}>Preview reset…</button>
       ) : (
         <>
           <p>
@@ -199,7 +234,7 @@ function CatalogCleanupCard({ onChanged }: { onChanged: () => void }) {
             <strong>{plural(reset.History, "watch-history entry", "watch-history entries")}</strong>. Type <code>{RESET_CONFIRM}</code> to confirm.
           </p>
           <input aria-label="Confirmation" value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={RESET_CONFIRM} />{" "}
-          <button className="danger" disabled={act.busy || confirm !== RESET_CONFIRM} onClick={() => void doReset()}>Reset catalogs</button>{" "}
+          <button className="danger" disabled={act.busy || running || confirm !== RESET_CONFIRM} onClick={() => void doReset()}>Reset catalogs</button>{" "}
           <button className="link small" onClick={() => { setReset(undefined); setConfirm(""); }}>Cancel</button>
         </>
       )}

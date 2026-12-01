@@ -124,6 +124,8 @@ type api struct {
 	// prefetches are the collections in flight, by item, for a second
 	// details request to wait on.
 	prefetches sync.Map
+	// catalogJob is the background catalog cleanup or reset (libraryadmin.go).
+	catalogJob catalogJob
 	// setMu serializes changes to stream sets (a pick, its late subtitles).
 	setMu sync.Mutex
 	// probeSem and probeFlight bound stream choice probes (probeChoice).

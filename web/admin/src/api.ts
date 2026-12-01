@@ -157,6 +157,17 @@ export interface CatalogCleanup {
   History: number; // reset: watch-history entries deleted
 }
 
+// GET /blockbustr/libraries/cleanup/status: the background cleanup or
+// reset running, or the last one that ran.
+export interface CatalogJob {
+  Kind: "" | "cleanup" | "reset";
+  Running: boolean;
+  Started?: string;
+  Finished?: string;
+  Result?: CatalogCleanup;
+  Error?: string;
+}
+
 export interface Session {
   Id: string;
   Client: string;

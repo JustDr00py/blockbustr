@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -29,6 +31,7 @@ func (a *api) registerLibraryAdmin(rt *jfapi.Router) {
 	rt.Post("/blockbustr/libraries/{folderId}", a.requireAdmin(a.updateLibrary))
 	if a.CatalogSync != nil {
 		rt.Get("/blockbustr/libraries/cleanup", a.requireAdmin(a.catalogCleanup(false)))
+		rt.Get("/blockbustr/libraries/cleanup/status", a.requireAdmin(a.catalogJobStatus))
 		rt.Post("/blockbustr/libraries/cleanup", a.requireAdmin(a.catalogCleanup(true)))
 		rt.Get("/blockbustr/libraries/reset", a.requireAdmin(a.catalogReset(false)))
 		rt.Post("/blockbustr/libraries/reset", a.requireAdmin(a.catalogReset(true)))
@@ -44,10 +47,15 @@ type CatalogSyncer interface {
 
 // catalogCleanup serves /blockbustr/libraries/cleanup: GET reports what
 // deleting the catalog libraries of removed addons and catalogs would do,
-// POST does it (stremio.Syncer.CleanupLeftovers). Watched titles are kept.
+// POST starts it (stremio.Syncer.CleanupLeftovers) as a background job.
+// Watched titles are kept.
 func (a *api) catalogCleanup(apply bool) func(http.ResponseWriter, *http.Request, auth.Session) {
 	return func(w http.ResponseWriter, r *http.Request, _ auth.Session) {
-		res, err := a.CatalogSync.CleanupLeftovers(r.Context(), !apply)
+		if apply {
+			a.startCatalogJob(w, r, "cleanup", a.CatalogSync.CleanupLeftovers)
+			return
+		}
+		res, err := a.CatalogSync.CleanupLeftovers(r.Context(), true)
 		a.writeCleanup(w, r, res, err)
 	}
 }
@@ -58,8 +66,8 @@ const resetConfirm = "DELETE CATALOGS"
 
 // catalogReset serves /blockbustr/libraries/reset: GET reports what
 // deleting every catalog library, its titles and their watch history would
-// do, POST {"Confirm": "DELETE CATALOGS"} does it and re-syncs the enabled
-// catalogs (stremio.Syncer.ResetCatalogs).
+// do, POST {"Confirm": "DELETE CATALOGS"} starts it as a background job,
+// which then re-syncs the enabled catalogs (stremio.Syncer.ResetCatalogs).
 func (a *api) catalogReset(apply bool) func(http.ResponseWriter, *http.Request, auth.Session) {
 	return func(w http.ResponseWriter, r *http.Request, _ auth.Session) {
 		if apply {
@@ -68,8 +76,10 @@ func (a *api) catalogReset(apply bool) func(http.ResponseWriter, *http.Request, 
 				jfapi.WriteJSON(w, r, http.StatusBadRequest, map[string]string{"Error": `body must be {"Confirm": "` + resetConfirm + `"}`})
 				return
 			}
+			a.startCatalogJob(w, r, "reset", a.CatalogSync.ResetCatalogs)
+			return
 		}
-		res, err := a.CatalogSync.ResetCatalogs(r.Context(), !apply)
+		res, err := a.CatalogSync.ResetCatalogs(r.Context(), true)
 		a.writeCleanup(w, r, res, err)
 	}
 }
@@ -87,6 +97,71 @@ func (a *api) writeCleanup(w http.ResponseWriter, r *http.Request, res stremio.C
 		res.Libraries = []string{}
 	}
 	jfapi.WriteJSON(w, r, http.StatusOK, res)
+}
+
+// catalogJob is the cleanup or reset running, or the last one that ran.
+// They run in the background: on a large database they take minutes,
+// longer than a proxy (Cloudflare: 100 s) waits for an answer, and a
+// request cut off would cancel the transaction and undo it all.
+type catalogJob struct {
+	mu     sync.Mutex
+	status catalogJobStatus
+}
+
+// catalogJobStatus is GET /blockbustr/libraries/cleanup/status.
+type catalogJobStatus struct {
+	Kind     string // "cleanup" or "reset"; "" before the first job
+	Running  bool
+	Started  *time.Time       `json:",omitempty"`
+	Finished *time.Time       `json:",omitempty"`
+	Result   *stremio.Cleanup `json:",omitempty"`
+	Error    string           `json:",omitempty"`
+}
+
+func (a *api) catalogJobStatus(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+	a.catalogJob.mu.Lock()
+	st := a.catalogJob.status
+	a.catalogJob.mu.Unlock()
+	jfapi.WriteJSON(w, r, http.StatusOK, st)
+}
+
+// startCatalogJob runs run as the background job kind, answering 202 with
+// its status, or 409 while another runs.
+func (a *api) startCatalogJob(w http.ResponseWriter, r *http.Request, kind string, run func(context.Context, bool) (stremio.Cleanup, error)) {
+	j := &a.catalogJob
+	j.mu.Lock()
+	if j.status.Running {
+		j.mu.Unlock()
+		jfapi.WriteJSON(w, r, http.StatusConflict, map[string]string{"Error": "a catalog " + j.status.Kind + " is already running"})
+		return
+	}
+	now := time.Now()
+	j.status = catalogJobStatus{Kind: kind, Running: true, Started: &now}
+	st := j.status
+	j.mu.Unlock()
+
+	// Not the request's context: the job outlives the request.
+	ctx := context.WithoutCancel(r.Context())
+	go func() {
+		res, err := run(ctx, false)
+		if res.Libraries == nil {
+			res.Libraries = []string{}
+		}
+		done := time.Now()
+		j.mu.Lock()
+		j.status.Running, j.status.Finished = false, &done
+		if err != nil {
+			j.status.Error = err.Error()
+			if errors.Is(err, stremio.ErrSyncRunning) {
+				j.status.Error = "a catalog sync is busy; try again in a minute"
+			}
+			a.Log.ErrorContext(ctx, "catalog "+kind+" failed", "err", err)
+		} else {
+			j.status.Result = &res
+		}
+		j.mu.Unlock()
+	}()
+	jfapi.WriteJSON(w, r, http.StatusAccepted, st)
 }
 
 // adminLibrary is one row of GET /blockbustr/libraries.
