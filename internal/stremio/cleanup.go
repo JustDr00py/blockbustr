@@ -3,6 +3,7 @@ package stremio
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -20,8 +21,9 @@ import (
 // ResetCatalogs deletes every catalog library. Users, devices, addons,
 // debrid accounts, settings and stats are never touched.
 
-// ErrSyncRunning: a catalog sync is running; cleanups wait for it to end.
-var ErrSyncRunning = errors.New("stremio: a catalog sync is running; try again when it ends")
+// ErrSyncRunning: a catalog's library was being written for longer than a
+// cleanup waits (lockWait).
+var ErrSyncRunning = errors.New("stremio: a catalog sync is busy; try again in a minute")
 
 // Cleanup is what a cleanup removed, or would remove (a dry run).
 type Cleanup struct {
@@ -128,14 +130,25 @@ func (s *Syncer) ResetCatalogs(ctx context.Context, dryRun bool) (Cleanup, error
 	return out, nil
 }
 
-// exclusive runs fn in a transaction while no catalog sync runs (one
-// starting meanwhile waits), rolled back if dryRun.
+// lockWait is how long a cleanup waits for the catalog being synced to be
+// written; the next one waits for the cleanup.
+const lockWait = 2 * time.Minute
+
+// exclusive runs fn in a transaction while no catalog's library is being
+// written (a running sync pauses before its next catalog), rolled back if
+// dryRun.
 func (s *Syncer) exclusive(ctx context.Context, fn func(*db.Queries) error, dryRun bool) error {
-	if !s.mu.TryLock() {
+	wait, cancel := context.WithTimeout(ctx, lockWait)
+	err := s.lock(wait)
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return ErrSyncRunning
 	}
-	defer s.mu.Unlock()
-	err := pgx.BeginFunc(ctx, s.Registry.Pool, func(tx pgx.Tx) error {
+	defer s.unlock()
+	err = pgx.BeginFunc(ctx, s.Registry.Pool, func(tx pgx.Tx) error {
 		if err := fn(db.New(tx)); err != nil {
 			return err
 		}

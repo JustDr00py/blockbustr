@@ -84,6 +84,15 @@ func TestCatalogCleanupLeftovers(t *testing.T) {
 		t.Fatalf("catalog libraries before: %d, want 3", n)
 	}
 
+	// A sync running meanwhile doesn't lock the cleanup out: it waits for
+	// the catalog being written, not the whole sync.
+	done := make(chan error, 1)
+	go func() { done <- sf.sync.SyncAll(t.Context()) }()
+	cleanupCall(t, sf, "GET", "/blockbustr/libraries/cleanup", admin, "")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
 	// The preview changes nothing.
 	want := stremio.Cleanup{Libraries: []string{"Popular Movies", "Popular Shows"}, Titles: 1, Kept: 2}
 	if got := cleanupCall(t, sf, "GET", "/blockbustr/libraries/cleanup", admin, ""); !slices.Equal(got.Libraries, want.Libraries) || got.Titles != want.Titles || got.Kept != want.Kept {

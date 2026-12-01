@@ -77,7 +77,7 @@ func (a *api) catalogReset(apply bool) func(http.ResponseWriter, *http.Request, 
 func (a *api) writeCleanup(w http.ResponseWriter, r *http.Request, res stremio.Cleanup, err error) {
 	switch {
 	case errors.Is(err, stremio.ErrSyncRunning):
-		jfapi.WriteJSON(w, r, http.StatusConflict, map[string]string{"Error": "a catalog sync is running; try again when it ends"})
+		jfapi.WriteJSON(w, r, http.StatusConflict, map[string]string{"Error": "a catalog sync is busy; try again in a minute"})
 		return
 	case err != nil:
 		a.internalError(w, r, err)

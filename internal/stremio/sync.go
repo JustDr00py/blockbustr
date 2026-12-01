@@ -72,7 +72,10 @@ type Syncer struct {
 	// without a key, leaves it keyed by its TMDB id.
 	IMDb IMDbResolver
 
-	mu       sync.Mutex // held by SyncAll and the cleanups (cleanup.go)
+	// writing is held while a catalog's library is written (one catalog
+	// at a time, not a whole sync) and by the cleanups (cleanup.go), which
+	// so get in between two catalogs.
+	writing  chan struct{}
 	once     sync.Once
 	trigger  chan struct{}
 	reset    chan struct{}
@@ -81,8 +84,23 @@ type Syncer struct {
 }
 
 func (s *Syncer) init() {
-	s.once.Do(func() { s.trigger, s.reset = make(chan struct{}, 1), make(chan struct{}, 1) })
+	s.once.Do(func() {
+		s.trigger, s.reset, s.writing = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+	})
 }
+
+// lock takes writing, waiting (in turn) until ctx ends.
+func (s *Syncer) lock(ctx context.Context) error {
+	s.init()
+	select {
+	case s.writing <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Syncer) unlock() { <-s.writing }
 
 // SetPages changes the pages synced per catalog from the next sync on.
 func (s *Syncer) SetPages(n int) { s.pages.Store(int64(n)) }
@@ -155,10 +173,12 @@ type addonInfo struct {
 // catalogs (or addons) that were disabled or removed. One catalog failing
 // doesn't stop the others.
 func (s *Syncer) SyncAll(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.lock(ctx); err != nil {
+		return err
+	}
 	q := s.Registry.q()
 	orphans, err := q.DisableOrphanStremioLibraries(ctx)
+	s.unlock()
 	if err != nil {
 		return err
 	}
@@ -187,9 +207,24 @@ func (s *Syncer) SyncAll(ctx context.Context) error {
 		if !ok {
 			continue // couldn't be opened (logged)
 		}
-		if err := s.syncCatalog(ctx, ad, metaSources(ad, order), row); err != nil {
+		if err := s.lock(ctx); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		lib, err := s.syncCatalog(ctx, ad, metaSources(ad, order), row)
+		s.unlock()
+		if err != nil {
 			errs = append(errs, fmt.Errorf("catalog %s/%s of %s: %w", row.CatalogType, row.CatalogID, ad.row.Host, err))
 		}
+		if lib == nil {
+			continue
+		}
+		// Enrichment can take minutes on a new library: outside the lock.
+		if s.Refresh != nil {
+			if err := s.Refresh(ctx, *lib); err != nil {
+				s.Log.Warn("stremio library metadata refresh failed", "library", lib.Name, "err", err)
+			}
+		}
+		s.Events.Publish(ctx, events.Event{Kind: events.LibraryChanged, Libraries: []uuid.UUID{lib.ID}})
 	}
 	return errors.Join(errs...)
 }
@@ -273,22 +308,23 @@ func (s *Syncer) ensureLibrary(ctx context.Context, ad addonInfo, row db.ListSyn
 	return folder(lib)
 }
 
-// syncCatalog refreshes one catalog's library.
-func (s *Syncer) syncCatalog(ctx context.Context, ad addonInfo, sources []addonInfo, row db.ListSyncCatalogsRow) error {
+// syncCatalog writes one catalog's library; it returns the library when
+// it was synced, for SyncAll to enrich.
+func (s *Syncer) syncCatalog(ctx context.Context, ad addonInfo, sources []addonInfo, row db.ListSyncCatalogsRow) (*db.Library, error) {
 	if CollectionType(row.CatalogType) == "" {
-		return nil // can't be enabled through the API; ignore a stray row
+		return nil, nil // can't be enabled through the API; ignore a stray row
 	}
 	lib, folder, err := s.ensureLibrary(ctx, ad, row)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if s.Cache != nil {
 		lock, ok, err := s.Cache.TryLock(ctx, cache.ScanLockKey(lib.ID), cache.ScanLockTTL)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !ok {
-			return nil // another instance is syncing it
+			return nil, nil // another instance is syncing it
 		}
 		defer func() { _ = lock.Unlock(context.WithoutCancel(ctx)) }()
 	}
@@ -296,15 +332,15 @@ func (s *Syncer) syncCatalog(ctx context.Context, ad addonInfo, sources []addonI
 	q := s.Registry.q()
 	dbStart, err := q.DBNow(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	metas, err := s.page(ctx, ad, row)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(metas) == 0 {
 		s.Log.Warn("stremio catalog empty; library left as it was", "library", lib.Name)
-		return nil
+		return nil, nil
 	}
 	w := &catalogWriter{s: s, q: q, lib: lib, folder: &folder, addon: ad.row.ID}
 	var series []Meta
@@ -312,7 +348,7 @@ func (s *Syncer) syncCatalog(ctx context.Context, ad addonInfo, sources []addonI
 	for i, m := range metas {
 		id, home, err := w.title(ctx, m, row.CatalogType, i)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// A series' episodes come from its home library's catalog only:
 		// another catalog may list them by other ids.
@@ -325,7 +361,7 @@ func (s *Syncer) syncCatalog(ctx context.Context, ad addonInfo, sources []addonI
 	}
 	missing, err := s.retire(ctx, q, lib.ID, dbStart)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	grace := s.MissingGrace
 	if grace <= 0 {
@@ -333,25 +369,19 @@ func (s *Syncer) syncCatalog(ctx context.Context, ad addonInfo, sources []addonI
 	}
 	cutoff := dbStart.Add(-grace)
 	if err := q.DeleteMissingMemberships(ctx, db.DeleteMissingMembershipsParams{LibraryID: lib.ID, Cutoff: &cutoff}); err != nil {
-		return err
+		return nil, err
 	}
 	deleted, err := q.DeleteMissingBefore(ctx, db.DeleteMissingBeforeParams{LibraryID: lib.ID, Cutoff: &cutoff})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := q.DeleteEmptySeasons(ctx, lib.ID); err != nil {
-		return err
+		return nil, err
 	}
 	// Empty series stay: their episodes may come later (P3.15).
 	s.Log.Info("stremio catalog synced", "library", lib.Name, "titles", len(metas), "episodes", w.episodeCount,
 		"episode_fetch_failed", w.metaFailed, "missing", missing, "deleted", deleted, "took", time.Since(start).Round(time.Millisecond))
-	if s.Refresh != nil {
-		if err := s.Refresh(ctx, lib); err != nil {
-			s.Log.Warn("stremio library metadata refresh failed", "library", lib.Name, "err", err)
-		}
-	}
-	s.Events.Publish(ctx, events.Event{Kind: events.LibraryChanged, Libraries: []uuid.UUID{lib.ID}})
-	return nil
+	return &lib, nil
 }
 
 // page fetches the catalog's first pages (skip by the count so far, since
