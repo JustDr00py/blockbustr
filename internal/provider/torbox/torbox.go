@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sysadmin/blockbustr/internal/provider"
@@ -28,6 +29,44 @@ type Client struct {
 	apiKey  string
 	baseURL string
 	http    *provider.Client
+
+	// cooldownUntil: TorBox put the account in a download cooldown (its
+	// adds are queued, not started) until then; AddMagnet refuses without
+	// asking, so playback moves to the next account instead of piling
+	// torrents into TorBox's queue.
+	mu            sync.Mutex
+	cooldownUntil time.Time
+}
+
+// unqueuedBackoff is how long adds are skipped after one came back queued
+// when /user/me doesn't say when the cooldown ends.
+const unqueuedBackoff = time.Hour
+
+func (c *Client) cooldown() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cooldownUntil
+}
+
+func (c *Client) setCooldown(t time.Time) {
+	c.mu.Lock()
+	c.cooldownUntil = t
+	c.mu.Unlock()
+}
+
+// parseTime reads TorBox's timestamps: RFC 3339, sometimes without a zone
+// (UTC).
+func parseTime(s string) (time.Time, bool) {
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse("2006-01-02T15:04:05.999999999", s); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
 }
 
 // New builds a TorBox client with an API key from TorBox settings.
@@ -195,15 +234,24 @@ func fileID(v any) string {
 func (c *Client) AccountInfo(ctx context.Context) (provider.Account, error) {
 	// Envelope data for /user/me is the user object itself.
 	var u struct {
-		Email       string `json:"email"`
-		PlanExpires string `json:"plan_expires_at"`
+		Email          string `json:"email"`
+		PremiumExpires string `json:"premium_expires_at"`
+		PlanExpires    string `json:"plan_expires_at"` // older responses
+		CooldownUntil  string `json:"cooldown_until"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/user/me", nil, nil, &u); err != nil {
 		return provider.Account{}, err
 	}
 	acct := provider.Account{Username: u.Email}
-	if t, err := time.Parse(time.RFC3339, u.PlanExpires); err == nil {
+	if t, ok := parseTime(u.PremiumExpires); ok {
 		acct.PremiumUntil = t
+	} else if t, ok := parseTime(u.PlanExpires); ok {
+		acct.PremiumUntil = t
+	}
+	if t, ok := parseTime(u.CooldownUntil); ok {
+		c.setCooldown(t)
+	} else {
+		c.setCooldown(time.Time{})
 	}
 	return acct, nil
 }
@@ -272,8 +320,14 @@ func (t tbTorrent) torrent() provider.Torrent {
 }
 
 // AddMagnet implements provider.Provider. TorBox queues instantly when the
-// content is cached.
+// content is cached. During a download cooldown TorBox only queues the
+// torrent (a queued_id, no torrent_id) and won't start it for hours: that
+// is a refusal, so the next account serves it, and further adds are
+// skipped until the cooldown ends.
 func (c *Client) AddMagnet(ctx context.Context, magnet string) (string, bool, error) {
+	if until := c.cooldown(); time.Now().Before(until) {
+		return "", false, fmt.Errorf("torbox: account in download cooldown until %s", until.Format(time.RFC3339))
+	}
 	form := url.Values{
 		"magnet":    {magnet},
 		"seed":      {"3"},
@@ -281,6 +335,7 @@ func (c *Client) AddMagnet(ctx context.Context, magnet string) (string, bool, er
 	}
 	var created struct {
 		TorrentID any    `json:"torrent_id"`
+		QueuedID  any    `json:"queued_id"`
 		Name      string `json:"name"`
 		Status    string `json:"status"`
 	}
@@ -288,6 +343,14 @@ func (c *Client) AddMagnet(ctx context.Context, magnet string) (string, bool, er
 		return "", false, err
 	}
 	id := fileID(created.TorrentID)
+	if (id == "" || id == "<nil>") && created.QueuedID != nil {
+		// Ask when the cooldown ends; failing that, back off a while.
+		if _, err := c.AccountInfo(ctx); err != nil || !time.Now().Before(c.cooldown()) {
+			c.setCooldown(time.Now().Add(unqueuedBackoff))
+		}
+		return "", false, fmt.Errorf("torbox: torrent only queued (download cooldown until %s); left to the next account",
+			c.cooldown().Format(time.RFC3339))
+	}
 	if id == "" || id == "<nil>" {
 		return "", false, fmt.Errorf("torbox: createtorrent returned no torrent id")
 	}

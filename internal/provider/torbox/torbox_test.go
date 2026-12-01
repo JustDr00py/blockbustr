@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testClient(t *testing.T, handler http.HandlerFunc) *Client {
@@ -31,8 +32,8 @@ func TestAccountInfo(t *testing.T) {
 			t.Errorf("auth = %q", got)
 		}
 		writeEnvelope(w, map[string]any{
-			"email":           "user@example.com",
-			"plan_expires_at": "2027-01-01T00:00:00Z",
+			"email":              "user@example.com",
+			"premium_expires_at": "2027-01-01T00:00:00Z",
 		})
 	})
 	acct, err := c.AccountInfo(context.Background())
@@ -198,5 +199,64 @@ func TestTorrentNotFound(t *testing.T) {
 	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) { writeEnvelope(w, nil) })
 	if _, err := c.Torrent(context.Background(), "42"); err == nil {
 		t.Error("missing torrent returned no error")
+	}
+}
+
+func TestAccountInfoOlderPlanField(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		writeEnvelope(w, map[string]any{"email": "u@example.com", "plan_expires_at": "2027-01-01T00:00:00Z"})
+	})
+	acct, err := c.AccountInfo(context.Background())
+	if err != nil || acct.PremiumUntil.Year() != 2027 {
+		t.Errorf("acct = %+v, %v", acct, err)
+	}
+}
+
+// During a download cooldown TorBox answers an add with only a queued_id:
+// the add is refused (the next account serves it), and later adds are
+// skipped without asking until the cooldown TorBox reports ends.
+func TestAddMagnetCooldown(t *testing.T) {
+	var adds int
+	cooldown := time.Now().Add(3 * time.Hour).UTC().Format("2006-01-02T15:04:05.000000")
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/torrents/createtorrent":
+			adds++
+			writeEnvelope(w, map[string]any{"queued_id": 51, "hash": "hash", "auth_id": "x"})
+		case "/user/me":
+			writeEnvelope(w, map[string]any{"email": "u@example.com", "cooldown_until": cooldown})
+		default:
+			t.Errorf("path = %s", r.URL.Path)
+		}
+	})
+	for i := range 3 {
+		id, _, err := c.AddMagnet(context.Background(), "magnet:?xt=urn:btih:hash")
+		if err == nil || id != "" || !strings.Contains(err.Error(), "cooldown") {
+			t.Errorf("add %d: id=%q err=%v, want a cooldown refusal", i, id, err)
+		}
+	}
+	if adds != 1 {
+		t.Errorf("createtorrent called %d times, want 1 (then skipped during the cooldown)", adds)
+	}
+	if got := time.Until(c.cooldown()); got < 2*time.Hour || got > 4*time.Hour {
+		t.Errorf("cooldown in %v, want about 3h (from /user/me)", got)
+	}
+}
+
+// Without a cooldown time from /user/me, adds back off for an hour.
+func TestAddMagnetQueuedWithoutCooldownTime(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/torrents/createtorrent":
+			writeEnvelope(w, map[string]any{"queued_id": "q1"})
+		case "/user/me":
+			writeEnvelope(w, map[string]any{"email": "u@example.com"})
+		}
+	})
+	if _, _, err := c.AddMagnet(context.Background(), "magnet:?xt=urn:btih:hash"); err == nil {
+		t.Fatal("queued add accepted")
+	}
+	if got := time.Until(c.cooldown()); got < 50*time.Minute || got > unqueuedBackoff {
+		t.Errorf("backoff %v, want about %v", got, unqueuedBackoff)
 	}
 }
