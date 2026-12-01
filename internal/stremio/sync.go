@@ -72,6 +72,7 @@ type Syncer struct {
 	// without a key, leaves it keyed by its TMDB id.
 	IMDb IMDbResolver
 
+	mu       sync.Mutex // held by SyncAll and the cleanups (cleanup.go)
 	once     sync.Once
 	trigger  chan struct{}
 	reset    chan struct{}
@@ -154,6 +155,8 @@ type addonInfo struct {
 // catalogs (or addons) that were disabled or removed. One catalog failing
 // doesn't stop the others.
 func (s *Syncer) SyncAll(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	q := s.Registry.q()
 	orphans, err := q.DisableOrphanStremioLibraries(ctx)
 	if err != nil {

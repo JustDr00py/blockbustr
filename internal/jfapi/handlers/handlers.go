@@ -72,8 +72,9 @@ type Deps struct {
 	// leaves those routes out.
 	Addons *stremio.Registry
 	// CatalogSync re-syncs catalog libraries after an addon or catalog
-	// changes (stremio.Syncer); nil waits for the next scheduled sync.
-	CatalogSync interface{ Trigger() }
+	// changes, and cleans them up (stremio.Syncer); nil waits for the next
+	// scheduled sync and leaves the cleanup routes out.
+	CatalogSync CatalogSyncer
 	// Streams collects addon streams for catalog titles at PlaybackInfo
 	// (stremio.Collector); nil leaves them with a placeholder source.
 	Streams StreamCollector

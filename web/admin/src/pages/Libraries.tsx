@@ -1,8 +1,14 @@
 import { useState } from "react";
-import { api, type AdminLibrary } from "../api";
+import { api, type AdminLibrary, type CatalogCleanup } from "../api";
 import { ErrorNote, PageHeader, Toggle, useAction, useLoad } from "../ui";
 
 const load = () => api<AdminLibrary[]>("GET", "/blockbustr/libraries");
+const loadLeftovers = () => api<CatalogCleanup>("GET", "/blockbustr/libraries/cleanup");
+
+// The words the reset must be confirmed with (handlers.resetConfirm).
+const RESET_CONFIRM = "DELETE CATALOGS";
+
+const plural = (n: number, one: string, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
 export default function Libraries() {
   const { data, error, reload } = useLoad(load);
@@ -102,6 +108,101 @@ export default function Libraries() {
         </table>
         <button className="link small" onClick={reload}>Refresh list</button>
       </div>
+      <CatalogCleanupCard onChanged={reload} />
     </>
+  );
+}
+
+// CatalogCleanupCard removes what switching addons leaves behind (the
+// libraries of removed addons' catalogs) and, separately, resets every
+// catalog library.
+function CatalogCleanupCard({ onChanged }: { onChanged: () => void }) {
+  const leftovers = useLoad(loadLeftovers);
+  const act = useAction();
+  const [note, setNote] = useState<string>();
+  const [reset, setReset] = useState<CatalogCleanup>();
+  const [confirm, setConfirm] = useState("");
+
+  // run's after gets no result: each call keeps its own.
+  let result: CatalogCleanup;
+  const keep = (p: Promise<CatalogCleanup>) => p.then((r) => (result = r));
+
+  const removeLeftovers = () =>
+    act.run(
+      () => keep(api<CatalogCleanup>("POST", "/blockbustr/libraries/cleanup")),
+      () => {
+        const r = result;
+        setNote(`Removed ${plural(r.Libraries.length, "library", "libraries")} and ${plural(r.Titles, "title")}; kept ${plural(r.Kept, "watched title")}.`);
+        leftovers.reload();
+        onChanged();
+      },
+    );
+  const previewReset = () => act.run(() => keep(api<CatalogCleanup>("GET", "/blockbustr/libraries/reset")), () => setReset(result));
+  const doReset = () =>
+    act.run(
+      () => keep(api<CatalogCleanup>("POST", "/blockbustr/libraries/reset", { Confirm: confirm })),
+      () => {
+        const r = result;
+        setNote(`Reset: deleted ${plural(r.Libraries.length, "library", "libraries")}, ${plural(r.Titles, "title")} and ${plural(r.History, "watch-history entry", "watch-history entries")}. Catalog sync started.`);
+        setReset(undefined);
+        setConfirm("");
+        leftovers.reload();
+        onChanged();
+      },
+    );
+
+  const l = leftovers.data;
+  return (
+    <div className="card">
+      <h3>Clean up catalogs</h3>
+      <ErrorNote error={leftovers.error ?? act.error} />
+      {note && <p className="muted">{note}</p>}
+
+      <h4>Leftover libraries</h4>
+      <p className="muted small">
+        Removing an addon (or a catalog its manifest drops) switches its libraries off but keeps them, in case it comes
+        back. Switching addons — AIOStreams to Torrentio and a catalog addon, say — doesn't need anything else: streams
+        come from every enabled addon, and a title listed by the new catalogs is the same item, with its watch history.
+        Removing the leftovers deletes their titles, except titles another catalog lists and titles someone watched,
+        favourited or is partway through, which stay in Continue Watching, Favourites and search.
+      </p>
+      {l &&
+        (l.Libraries.length === 0 ? (
+          <p className="muted small">No leftover libraries.</p>
+        ) : (
+          <>
+            <p>
+              {l.Libraries.join(", ")}: removing {l.Libraries.length === 1 ? "it" : "them"} deletes {plural(l.Titles, "title")} and
+              keeps {plural(l.Kept, "watched title")}.
+            </p>
+            <button
+              disabled={act.busy}
+              onClick={() => window.confirm(`Remove ${plural(l.Libraries.length, "leftover library", "leftover libraries")}?`) && removeLeftovers()}
+            >
+              Remove leftovers
+            </button>
+          </>
+        ))}
+
+      <h4>Reset all catalogs</h4>
+      <p className="muted small">
+        Deletes every catalog library and search result, with <strong>all watch history, favourites and resume points</strong> on
+        them, then syncs the enabled catalogs again from scratch. Users, addons, debrid accounts, settings, file libraries and
+        stats stay. Back up first (<code>deploy/backup.sh</code>).
+      </p>
+      {!reset ? (
+        <button className="danger" disabled={act.busy} onClick={() => void previewReset()}>Preview reset…</button>
+      ) : (
+        <>
+          <p>
+            This deletes {plural(reset.Libraries.length, "catalog library", "catalog libraries")}, {plural(reset.Titles, "title")} and{" "}
+            <strong>{plural(reset.History, "watch-history entry", "watch-history entries")}</strong>. Type <code>{RESET_CONFIRM}</code> to confirm.
+          </p>
+          <input aria-label="Confirmation" value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={RESET_CONFIRM} />{" "}
+          <button className="danger" disabled={act.busy || confirm !== RESET_CONFIRM} onClick={() => void doReset()}>Reset catalogs</button>{" "}
+          <button className="link small" onClick={() => { setReset(undefined); setConfirm(""); }}>Cancel</button>
+        </>
+      )}
+    </div>
   );
 }

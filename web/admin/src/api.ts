@@ -148,6 +148,15 @@ export interface AdminLibrary {
   Hidden: boolean;
 }
 
+// GET/POST /blockbustr/libraries/cleanup and /reset: what a catalog
+// cleanup removed, or would remove (GET).
+export interface CatalogCleanup {
+  Libraries: string[];
+  Titles: number;
+  Kept: number; // cleanup: watched titles kept (moved to the hidden search library)
+  History: number; // reset: watch-history entries deleted
+}
+
 export interface Session {
   Id: string;
   Client: string;

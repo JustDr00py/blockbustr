@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/sysadmin/blockbustr/internal/jfapi/dto"
 	"github.com/sysadmin/blockbustr/internal/library"
 	"github.com/sysadmin/blockbustr/internal/store/pg/db"
+	"github.com/sysadmin/blockbustr/internal/stremio"
 )
 
 // The admin's Libraries page: every enabled library in the order users
@@ -25,6 +27,66 @@ func (a *api) registerLibraryAdmin(rt *jfapi.Router) {
 	rt.Get("/blockbustr/libraries", a.requireAdmin(a.listLibraries))
 	rt.Post("/blockbustr/libraries/order", a.requireAdmin(a.orderLibraries))
 	rt.Post("/blockbustr/libraries/{folderId}", a.requireAdmin(a.updateLibrary))
+	if a.CatalogSync != nil {
+		rt.Get("/blockbustr/libraries/cleanup", a.requireAdmin(a.catalogCleanup(false)))
+		rt.Post("/blockbustr/libraries/cleanup", a.requireAdmin(a.catalogCleanup(true)))
+		rt.Get("/blockbustr/libraries/reset", a.requireAdmin(a.catalogReset(false)))
+		rt.Post("/blockbustr/libraries/reset", a.requireAdmin(a.catalogReset(true)))
+	}
+}
+
+// CatalogSyncer is stremio.Syncer as the handlers use it.
+type CatalogSyncer interface {
+	Trigger()
+	CleanupLeftovers(ctx context.Context, dryRun bool) (stremio.Cleanup, error)
+	ResetCatalogs(ctx context.Context, dryRun bool) (stremio.Cleanup, error)
+}
+
+// catalogCleanup serves /blockbustr/libraries/cleanup: GET reports what
+// deleting the catalog libraries of removed addons and catalogs would do,
+// POST does it (stremio.Syncer.CleanupLeftovers). Watched titles are kept.
+func (a *api) catalogCleanup(apply bool) func(http.ResponseWriter, *http.Request, auth.Session) {
+	return func(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+		res, err := a.CatalogSync.CleanupLeftovers(r.Context(), !apply)
+		a.writeCleanup(w, r, res, err)
+	}
+}
+
+// resetConfirm is the body POST /blockbustr/libraries/reset needs: the
+// reset deletes watch history, so a stray request mustn't do it.
+const resetConfirm = "DELETE CATALOGS"
+
+// catalogReset serves /blockbustr/libraries/reset: GET reports what
+// deleting every catalog library, its titles and their watch history would
+// do, POST {"Confirm": "DELETE CATALOGS"} does it and re-syncs the enabled
+// catalogs (stremio.Syncer.ResetCatalogs).
+func (a *api) catalogReset(apply bool) func(http.ResponseWriter, *http.Request, auth.Session) {
+	return func(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+		if apply {
+			var body struct{ Confirm string }
+			if err := jfapi.DecodeJSON(w, r, &body); err != nil || body.Confirm != resetConfirm {
+				jfapi.WriteJSON(w, r, http.StatusBadRequest, map[string]string{"Error": `body must be {"Confirm": "` + resetConfirm + `"}`})
+				return
+			}
+		}
+		res, err := a.CatalogSync.ResetCatalogs(r.Context(), !apply)
+		a.writeCleanup(w, r, res, err)
+	}
+}
+
+func (a *api) writeCleanup(w http.ResponseWriter, r *http.Request, res stremio.Cleanup, err error) {
+	switch {
+	case errors.Is(err, stremio.ErrSyncRunning):
+		jfapi.WriteJSON(w, r, http.StatusConflict, map[string]string{"Error": "a catalog sync is running; try again when it ends"})
+		return
+	case err != nil:
+		a.internalError(w, r, err)
+		return
+	}
+	if res.Libraries == nil {
+		res.Libraries = []string{}
+	}
+	jfapi.WriteJSON(w, r, http.StatusOK, res)
 }
 
 // adminLibrary is one row of GET /blockbustr/libraries.

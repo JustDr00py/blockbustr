@@ -1,0 +1,183 @@
+package handlers
+
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+
+	"github.com/sysadmin/blockbustr/internal/stremio"
+)
+
+// cleanupFixture: Cinemeta's popular catalogs and a rated movie catalog
+// that also lists The Matrix, synced. Someone favourited The Matrix
+// Reloaded and played an episode of Game of Thrones.
+func cleanupFixture(t *testing.T) (sf *syncFixture, admin string, ids map[string]string) {
+	t.Helper()
+	sf = newSyncFixture(t)
+	admin = `MediaBrowser Token="` + captureToken + `"`
+	sf.f.extra = map[string][]map[string]any{
+		"movie/imdbRating": {{"id": "tt0133093", "type": "movie", "name": "The Matrix", "releaseInfo": "1999"}},
+	}
+	if rec := call(t, sf.h, "POST", "/blockbustr/addons/"+sf.id+"/catalogs/movie/imdbRating", admin, `{"Enabled":true}`); rec.Code != 200 {
+		t.Fatalf("enable: %d %s", rec.Code, rec.Body)
+	}
+	sf.syncAll(t)
+
+	ids = map[string]string{}
+	rows, err := testPool.Query(t.Context(), `SELECT name, replace(id::text, '-', '') FROM items
+		WHERE canonical_key IS NOT NULL OR path = 'stremio:series:tt0944947:1:1'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var name, id string
+		_ = rows.Scan(&name, &id)
+		ids[name] = id
+	}
+	rows.Close()
+	for _, n := range []string{"The Matrix", "The Matrix Reloaded", "The Matrix Resurrections", "Game of Thrones", "Winter Is Coming"} {
+		if ids[n] == "" {
+			t.Fatalf("no %q among %v", n, ids)
+		}
+	}
+	if rec := call(t, sf.h, "POST", "/UserFavoriteItems/"+ids["The Matrix Reloaded"], admin, ""); rec.Code != 200 {
+		t.Fatalf("favourite: %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, sf.h, "POST", "/UserPlayedItems/"+ids["Winter Is Coming"], admin, ""); rec.Code != 200 {
+		t.Fatalf("played: %d %s", rec.Code, rec.Body)
+	}
+	return sf, admin, ids
+}
+
+func cleanupCall(t *testing.T, sf *syncFixture, method, path, admin, body string) stremio.Cleanup {
+	t.Helper()
+	rec := call(t, sf.h, method, path, admin, body)
+	if rec.Code != 200 {
+		t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body)
+	}
+	var c stremio.Cleanup
+	if err := json.Unmarshal(rec.Body.Bytes(), &c); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func catalogLibraryCount(t *testing.T) int {
+	t.Helper()
+	var n int
+	if err := testPool.QueryRow(t.Context(), `SELECT count(*) FROM libraries WHERE kind = 'stremio'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestCatalogCleanupLeftovers(t *testing.T) {
+	sf, admin, ids := cleanupFixture(t)
+
+	// The addon drops its popular catalogs (as when AIOStreams is
+	// replaced): their libraries are switched off and left behind.
+	if _, err := testPool.Exec(t.Context(), `DELETE FROM stremio_catalogs WHERE catalog_id = 'top'`); err != nil {
+		t.Fatal(err)
+	}
+	sf.syncAll(t)
+	if n := catalogLibraryCount(t); n != 3 {
+		t.Fatalf("catalog libraries before: %d, want 3", n)
+	}
+
+	// The preview changes nothing.
+	want := stremio.Cleanup{Libraries: []string{"Popular Movies", "Popular Shows"}, Titles: 1, Kept: 2}
+	if got := cleanupCall(t, sf, "GET", "/blockbustr/libraries/cleanup", admin, ""); !slices.Equal(got.Libraries, want.Libraries) || got.Titles != want.Titles || got.Kept != want.Kept {
+		t.Errorf("preview: %+v, want %+v", got, want)
+	}
+	if n := catalogLibraryCount(t); n != 3 {
+		t.Fatalf("catalog libraries after the preview: %d, want 3", n)
+	}
+
+	if got := cleanupCall(t, sf, "POST", "/blockbustr/libraries/cleanup", admin, ""); !slices.Equal(got.Libraries, want.Libraries) || got.Titles != want.Titles || got.Kept != want.Kept {
+		t.Errorf("cleanup: %+v, want %+v", got, want)
+	}
+	if n := catalogLibraryCount(t); n != 1 {
+		t.Errorf("catalog libraries after: %d, want the rated one", n)
+	}
+
+	// The Matrix stays in the rated library, the same item.
+	views := sf.views(t)
+	if len(views) != 1 {
+		t.Fatalf("views: %v", views)
+	}
+	for _, v := range views {
+		if got := sf.children(t, v.Id); len(got) != 1 || got[0].Id != ids["The Matrix"] {
+			t.Errorf("rated library: %v", got)
+		}
+	}
+	// The favourite and the played series are kept, with their state; the
+	// title nobody watched is gone.
+	var fav struct{ UserData struct{ IsFavorite bool } }
+	getJSON(t, sf.h, "/Items/"+ids["The Matrix Reloaded"], &fav)
+	if !fav.UserData.IsFavorite {
+		t.Error("The Matrix Reloaded lost its favourite")
+	}
+	var ep struct{ UserData struct{ Played bool } }
+	getJSON(t, sf.h, "/Items/"+ids["Winter Is Coming"], &ep)
+	if !ep.UserData.Played {
+		t.Error("Winter Is Coming lost its played state")
+	}
+	var favs struct{ Items []viewItem }
+	getJSON(t, sf.h, "/Items?Recursive=true&Filters=IsFavorite", &favs)
+	if itemNames(favs.Items) != "The Matrix Reloaded" {
+		t.Errorf("favourites: %s", itemNames(favs.Items))
+	}
+	if rec := call(t, sf.h, "GET", "/Items/"+ids["The Matrix Resurrections"], admin, ""); rec.Code != 404 {
+		t.Errorf("unwatched title kept: %d", rec.Code)
+	}
+
+	// Nothing left to clean up.
+	if got := cleanupCall(t, sf, "GET", "/blockbustr/libraries/cleanup", admin, ""); len(got.Libraries) != 0 || got.Titles != 0 {
+		t.Errorf("second preview: %+v", got)
+	}
+}
+
+func TestCatalogReset(t *testing.T) {
+	sf, admin, ids := cleanupFixture(t)
+
+	preview := cleanupCall(t, sf, "GET", "/blockbustr/libraries/reset", admin, "")
+	if len(preview.Libraries) != 3 || preview.Titles != 4 || preview.History != 2 {
+		t.Errorf("preview: %+v, want 3 libraries, 4 titles, 2 history", preview)
+	}
+	if n := catalogLibraryCount(t); n != 3 {
+		t.Fatalf("catalog libraries after the preview: %d", n)
+	}
+	if rec := call(t, sf.h, "POST", "/blockbustr/libraries/reset", admin, `{}`); rec.Code != 400 {
+		t.Errorf("reset without confirming: %d", rec.Code)
+	}
+	if rec := call(t, sf.h, "POST", "/blockbustr/libraries/reset", admin, `{"Confirm":"DELETE CATALOGS"}`); rec.Code != 200 {
+		t.Fatalf("reset: %d %s", rec.Code, rec.Body)
+	}
+	if n := catalogLibraryCount(t); n != 0 {
+		t.Errorf("catalog libraries after the reset: %d", n)
+	}
+	var history int
+	if err := testPool.QueryRow(t.Context(), `SELECT count(*) FROM user_data`).Scan(&history); err != nil || history != 0 {
+		t.Errorf("user data after the reset: %d (%v)", history, err)
+	}
+	var users, addons int
+	if err := testPool.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM stremio_addons)`).Scan(&users, &addons); err != nil || users == 0 || addons != 1 {
+		t.Errorf("users %d, addons %d (%v): the reset took them", users, addons, err)
+	}
+
+	// The next sync builds the enabled catalogs again, as new items.
+	sf.syncAll(t)
+	if n := catalogLibraryCount(t); n != 3 {
+		t.Errorf("catalog libraries after syncing: %d, want 3", n)
+	}
+	if _, ok := sf.views(t)["Popular Movies"]; !ok {
+		t.Errorf("views after syncing: %v", sf.views(t))
+	}
+	// Titles come back under their ids (from their IMDb ids), without the
+	// history they had.
+	var reloaded struct{ UserData struct{ IsFavorite bool } }
+	getJSON(t, sf.h, "/Items/"+ids["The Matrix Reloaded"], &reloaded)
+	if reloaded.UserData.IsFavorite {
+		t.Error("The Matrix Reloaded is still a favourite after the reset")
+	}
+}
