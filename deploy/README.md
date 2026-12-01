@@ -77,13 +77,17 @@ loginctl enable-linger "$USER"     # run user timers while you're logged out
 
 With docker, a root crontab line does the same: `30 3 * * * /path/to/blockbustr/deploy/backup.sh`.
 
-**Restore** (stop blockbustr first, so nothing writes during the restore):
+**Restore** with `deploy/restore.sh` (podman or docker, run on the server):
 
 ```bash
-podman stop blockbustr_blockbustr_1
-podman exec -i blockbustr_postgres_1 pg_restore -U blockbustr -d blockbustr --clean --if-exists --no-owner < deploy/backups/blockbustr-20261007-095908.dump
-podman restart blockbustr_redis_1   # drop caches (tokens, query results) from before the restore
-podman start blockbustr_blockbustr_1
+deploy/restore.sh                                                  # the newest dump in deploy/backups
+deploy/restore.sh deploy/backups/blockbustr-20261007-095908.dump   # a given one
 ```
 
-Restart Redis after every restore. A cached access token or query result could otherwise outlive the restored database for up to a day. A dump from an older blockbustr restores fine: migrations run on start. To check a dump without touching the live database, restore it into a scratch database (`CREATE DATABASE blockbustr_check`) and compare `SELECT count(*) FROM items`.
+It asks before changing anything, then:
+
+1. dumps the current database to `pre-restore-<time>.dump` in the backup directory, so a wrong restore can be undone by restoring that file (`SKIP_BACKUP=1` skips it);
+2. stops blockbustr, drops the database and creates it again, and loads the dump;
+3. restarts Redis, so no cached access token or query result outlives the restored database, and starts blockbustr, which runs any migrations newer than the dump.
+
+Dropping the database rather than restoring over it (`pg_restore --clean`) matters when the dump is older than the database: `--clean` only removes what the dump contains, so a table a newer migration created survives, and that migration then fails on start (`relation … already exists`). `YES=1` skips the question; `BACKUP_DIR` picks where dumps are found; `PG_CONTAINER`, `APP_CONTAINER` and `REDIS_CONTAINER` override the containers it finds. To check a dump without touching the live database, restore it into a scratch database (`CREATE DATABASE blockbustr_check`) and compare `SELECT count(*) FROM items`.
