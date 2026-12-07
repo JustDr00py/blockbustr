@@ -74,6 +74,7 @@ Then add a server in your Jellyfin app at `http://<host>:8096` and sign in with 
 `config.yaml` (annotated in [`config.example.yaml`](config.example.yaml)) holds libraries, transcoding, metadata, addon and search settings. `BLOCKBUSTR_*` environment variables override it.
 
 - **Libraries** are folders of movies or shows. Folders of `.strm` files work too.
+- **Usenet** comes through addons, not a built-in client: an AIOStreams configured with TorBox or Easynews returns usenet streams as ordinary links. `deploy/docker-compose.yml` can run a private AIOStreams with `--profile aiostreams` ([how](deploy/README.md#self-hosted-aiostreams-optional)).
 - **Stremio addons and debrid accounts** are added in the admin UI. Their URLs and keys are stored encrypted with `BLOCKBUSTR_SECRET_KEY` (generate one with `openssl rand -hex 32`), so keep a copy of that key with your backups.
 - **Metadata** comes from TMDB when `BLOCKBUSTR_TMDB_API_KEY` is set (or the key is entered on the admin UI's Settings page), otherwise from `.nfo` files and the addons.
 - **Settings page.** Stream proxy hosts, the TMDB key, how many versions are offered and probed, preferred languages and release groups, transcoding limits and catalog sync can be changed in the admin UI and apply at once. A setting that `config.yaml` or the environment sets is locked there.

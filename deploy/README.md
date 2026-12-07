@@ -32,6 +32,17 @@ Running compose from elsewhere, pass the file: `docker compose --env-file deploy
 - **podman-compose:** `up -d --build` does not replace a running container. After code changes run (in `deploy/`) `podman-compose -f docker-compose.yml -f docker-compose.podman.yml build blockbustr && podman-compose -f docker-compose.yml -f docker-compose.podman.yml up -d --force-recreate blockbustr`. podman-compose reads `.env` from the current directory, so run it in `deploy/` too.
 - **Rootless podman needs `docker-compose.podman.yml`** (`userns_mode: keep-id`). Without it the container user can't write `deploy/data/cache` (`mkdir /cache/images: permission denied`). `PODMAN_USERNS=keep-id` in the environment is *not* passed through by podman-compose.
 
+## Self-hosted AIOStreams (optional)
+
+The `aiostreams` profile runs a private [AIOStreams](https://github.com/Viren070/AIOStreams) next to blockbustr, so you don't depend on a public instance's rate limits or uptime. It's off by default; a plain `docker compose up -d` never starts it. blockbustr has no usenet client of its own: usenet sources (TorBox, Easynews…) come in through AIOStreams as ordinary HTTP streams.
+
+1. In `deploy/.env`, set `AIOSTREAMS_SECRET_KEY` (`openssl rand -hex 32`; it can't be changed after the first run) and `AIOSTREAMS_BASE_URL` (the URL you'll open it at; defaults to `http://localhost:3000`). `AIOSTREAMS_AUTH=user:pass` restricts who can use the instance.
+2. `mkdir -p data/aiostreams && docker compose --profile aiostreams up -d`
+3. Open the instance (`http://127.0.0.1:3000` on the server, or over SSH/Tailscale; the port is bound to loopback), create a configuration with your debrid and usenet services, and copy its manifest URL.
+4. In blockbustr's admin UI (Addons), add that manifest URL with the host replaced by `http://aiostreams:3000`, so blockbustr reaches it over the compose network.
+
+**With Cloudflare Tunnel**, the profiles combine: `docker compose --profile tunnel --profile aiostreams up -d`. In the Zero Trust dashboard, add a second public hostname to the same tunnel (say `aio.example.com`) with service `http://aiostreams:3000`, and set `AIOSTREAMS_BASE_URL=https://aio.example.com`. No second token is needed; with the profile off, that hostname answers 502.
+
 ## Backups
 
 Postgres holds everything that matters: libraries, items, users, tokens, watch state, addons and debrid accounts. Redis has no persistence and is rebuilt from Postgres (a test empties it and checks that clients see exactly the same answers: `TestRedisRebuildFromPostgres`). The cache directory (`deploy/data/cache`: images, subtitles, transcode segments) is downloaded or generated again on demand.
@@ -40,6 +51,7 @@ Back up three things:
 1. **The database**, with `deploy/backup.sh`. It runs `pg_dump --format=custom` inside the Postgres container and keeps the newest `KEEP` dumps (default 7, a week of nightly dumps) in `BACKUP_DIR` (default `deploy/backups/`, gitignored).
 2. **`deploy/.env`**, and above all `BLOCKBUSTR_SECRET_KEY`. Addon URLs and debrid API keys are sealed with it in the database, so a restored database without the same key can't use them; they have to be entered again. Keep a copy somewhere other than the backups.
 3. **`deploy/data/config/config.yaml`**, if you edited it.
+4. **`deploy/data/aiostreams/`** and `AIOSTREAMS_SECRET_KEY`, if you run the [AIOStreams profile](#self-hosted-aiostreams-optional). Its saved configurations live in that SQLite database, sealed with that key.
 
 ```bash
 deploy/backup.sh                                  # → deploy/backups/blockbustr-20261007-095908.dump

@@ -1,7 +1,8 @@
 # blockbustr dev/prod stack (TASKS P1.2): blockbustr + PostgreSQL + Redis.
 #   cd deploy && docker compose up -d --build
 #   (rootless podman: podman-compose -f docker-compose.yml -f docker-compose.podman.yml up -d --build)
-#   Add --profile tunnel to also expose blockbustr through Cloudflare Tunnel.
+#   Add --profile tunnel to also expose blockbustr through Cloudflare Tunnel,
+#   and --profile aiostreams to run your own AIOStreams addon (both combine).
 # Settings and secrets come from .env next to this file (copy .env.example);
 # compose reads it from the compose file's directory. The recon stack in
 # deploy/recon/ also wants port 8096; set BLOCKBUSTR_PORT to run both.
@@ -83,6 +84,39 @@ services:
       # reports a clear "token not set" error if the profile runs without one.
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     command: tunnel --no-autoupdate run
+
+  # Optional: a private AIOStreams instance (Stremio addon aggregator; also
+  # how usenet sources such as TorBox or Easynews reach blockbustr). Opt-in via
+  # the "aiostreams" profile:
+  #   docker compose --profile aiostreams up -d
+  # Set AIOSTREAMS_SECRET_KEY in .env first (openssl rand -hex 32; it can't be
+  # changed later). Configure it at AIOSTREAMS_BASE_URL, then add its manifest
+  # to blockbustr with the internal host: http://aiostreams:3000/stremio/...
+  # The cloudflared tunnel can publish it too: add a second public hostname
+  # with service http://aiostreams:3000. See deploy/README.md.
+  aiostreams:
+    image: ghcr.io/viren070/aiostreams:latest
+    restart: unless-stopped
+    profiles: ["aiostreams"]
+    environment:
+      # Empty by default so the stack still renders with the profile off;
+      # AIOStreams refuses to start without a key.
+      SECRET_KEY: ${AIOSTREAMS_SECRET_KEY:-}
+      BASE_URL: ${AIOSTREAMS_BASE_URL:-http://localhost:${AIOSTREAMS_PORT:-3000}}
+      AIOSTREAMS_AUTH: ${AIOSTREAMS_AUTH:-}   # optional user:pass,... for the instance
+    ports:
+      - "127.0.0.1:${AIOSTREAMS_PORT:-3000}:3000"   # config UI; publish it through the tunnel
+    volumes:
+      - ./data/aiostreams:/app/data   # SQLite database of saved configurations
+    security_opt:
+      - label=disable
+    # Declared here as well as in the image: podman's OCI images drop HEALTHCHECK.
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "/app/scripts/healthcheck.js"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 
   postgres:
     image: docker.io/library/postgres:17.11
