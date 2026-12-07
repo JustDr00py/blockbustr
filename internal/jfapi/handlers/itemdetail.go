@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/sysadmin/blockbustr/internal/auth"
 	"github.com/sysadmin/blockbustr/internal/jfapi"
@@ -179,9 +181,10 @@ func (a *api) rootFolderDto(user uuid.UUID) dto.BaseItemDto {
 	}
 }
 
-// getSimilar serves /Items/{id}/Similar (TASKS P1.21): same-kind items that
-// share genres, studios or people with the item, most-shared first. Movies
-// and series only; anything else (episodes, seasons) has no similar items.
+// getSimilar serves /Items/{id}/Similar (TASKS P1.21): same-kind library
+// items ranked by shared genres, then shared people and studios, then
+// community rating. Movies give movies; series, seasons and episodes give
+// series. Other kinds have no similar items.
 func (a *api) getSimilar(w http.ResponseWriter, r *http.Request, s auth.Session) {
 	user, ok := queryUser(r, s)
 	if !ok {
@@ -201,6 +204,27 @@ func (a *api) getSimilar(w http.ResponseWriter, r *http.Request, s auth.Session)
 	case !ok:
 		errorText(w, http.StatusNotFound)
 		return
+	}
+	// An episode or season is like its series: "more like this" lists
+	// other shows (never the one it belongs to).
+	switch it.Type {
+	case "Episode":
+		sid, err := a.Queries.EpisodeSeries(r.Context(), it.ID)
+		if err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				a.internalError(w, r, err)
+				return
+			}
+			jfapi.WriteJSON(w, r, http.StatusOK, queryResult([]dto.BaseItemDto{}))
+			return
+		}
+		it.ID, it.Type = sid, "Series"
+	case "Season":
+		if it.ParentID == nil {
+			jfapi.WriteJSON(w, r, http.StatusOK, queryResult([]dto.BaseItemDto{}))
+			return
+		}
+		it.ID, it.Type = *it.ParentID, "Series"
 	}
 	if it.Type != "Movie" && it.Type != "Series" {
 		jfapi.WriteJSON(w, r, http.StatusOK, queryResult([]dto.BaseItemDto{}))

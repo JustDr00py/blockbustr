@@ -117,25 +117,46 @@ type Movie struct {
 	} `json:"release_dates"`
 }
 
-// Show is a TV show's details with credits, images, ids and content ratings.
+// AggregateCredits is a show's cast across every season (/tv/{id}/aggregate_credits);
+// plain /tv/{id}/credits only lists the latest season's cast.
+type AggregateCredits struct {
+	Cast []AggregateCast `json:"cast"`
+}
+
+// AggregateCast is one actor with every character they played in the show.
+type AggregateCast struct {
+	ID          int             `json:"id"`
+	Name        string          `json:"name"`
+	ProfilePath string          `json:"profile_path"`
+	Order       int             `json:"order"`
+	Roles       []AggregateRole `json:"roles"`
+}
+
+// AggregateRole is one character an actor played, with its episode count.
+type AggregateRole struct {
+	Character    string `json:"character"`
+	EpisodeCount int    `json:"episode_count"`
+}
+
+// Show is a TV show's details with aggregate credits, images, ids and content ratings.
 type Show struct {
-	ID                  int     `json:"id"`
-	Name                string  `json:"name"`
-	OriginalName        string  `json:"original_name"`
-	OriginalLanguage    string  `json:"original_language"` // ISO 639-1, e.g. "ja"
-	Overview            string  `json:"overview"`
-	Tagline             string  `json:"tagline"`
-	FirstAirDate        string  `json:"first_air_date"`
-	LastAirDate         string  `json:"last_air_date"`
-	Status              string  `json:"status"` // "Returning Series", "Ended", "Canceled"
-	VoteAverage         float64 `json:"vote_average"`
-	PosterPath          string  `json:"poster_path"`
-	BackdropPath        string  `json:"backdrop_path"`
-	Genres              []Named `json:"genres"`
-	Networks            []Named `json:"networks"`
-	ProductionCompanies []Named `json:"production_companies"`
-	Credits             credits `json:"credits"`
-	Images              Images  `json:"images"`
+	ID                  int              `json:"id"`
+	Name                string           `json:"name"`
+	OriginalName        string           `json:"original_name"`
+	OriginalLanguage    string           `json:"original_language"` // ISO 639-1, e.g. "ja"
+	Overview            string           `json:"overview"`
+	Tagline             string           `json:"tagline"`
+	FirstAirDate        string           `json:"first_air_date"`
+	LastAirDate         string           `json:"last_air_date"`
+	Status              string           `json:"status"` // "Returning Series", "Ended", "Canceled"
+	VoteAverage         float64          `json:"vote_average"`
+	PosterPath          string           `json:"poster_path"`
+	BackdropPath        string           `json:"backdrop_path"`
+	Genres              []Named          `json:"genres"`
+	Networks            []Named          `json:"networks"`
+	ProductionCompanies []Named          `json:"production_companies"`
+	AggregateCredits    AggregateCredits `json:"aggregate_credits"`
+	Images              Images           `json:"images"`
 	ExternalIDs         struct {
 		IMDbID string `json:"imdb_id"`
 		TVDBID int    `json:"tvdb_id"`
@@ -195,11 +216,11 @@ func (c *Client) MovieDetails(ctx context.Context, id int) (Movie, error) {
 	return m, err
 }
 
-// ShowDetails fetches a show with credits, images, external ids and content ratings.
+// ShowDetails fetches a show with aggregate credits, images, external ids and content ratings.
 func (c *Client) ShowDetails(ctx context.Context, id int) (Show, error) {
 	var s Show
 	err := c.get(ctx, fmt.Sprintf("/tv/%d", id), url.Values{
-		"language": {c.language}, "append_to_response": {"credits,images,external_ids,content_ratings"},
+		"language": {c.language}, "append_to_response": {"aggregate_credits,images,external_ids,content_ratings"},
 		"include_image_language": {c.imageLanguages()},
 	}, &s)
 	return s, err

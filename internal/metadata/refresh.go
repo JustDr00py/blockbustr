@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ const (
 	// UnmatchedRetry is how long an item without a match waits for a retry.
 	UnmatchedRetry = 7 * 24 * time.Hour
 	// maxCast bounds the actors stored per item.
-	maxCast = 25
+	maxCast = 20
 )
 
 // Refresher applies metadata to a library's items.
@@ -407,7 +408,7 @@ func fromShow(d tmdb.Show, c *tmdb.Client) Meta {
 		ProviderIDs:      ids("Tmdb", strconv.Itoa(d.ID), "Imdb", d.ExternalIDs.IMDbID, "Tvdb", tvdb),
 		// Jellyfin lists a show's networks as its studios.
 		Genres: names(d.Genres), Studios: names(d.Networks),
-		People: credits(d.Credits.Cast, nil), Images: artwork(d.Images, d.PosterPath, d.BackdropPath, lang), Source: "tmdb",
+		People: credits(aggregateCast(d.AggregateCredits.Cast), nil), Images: artwork(d.Images, d.PosterPath, d.BackdropPath, lang), Source: "tmdb",
 	}
 	if d.OriginalName != d.Name {
 		m.OriginalTitle = d.OriginalName
@@ -438,6 +439,26 @@ func fromEpisode(s *tmdb.SeasonDetails, n int) Meta {
 		return m
 	}
 	return Meta{}
+}
+
+// aggregateCast flattens a show's all-seasons cast into billing-order
+// credits. An actor's Role is their characters, most episodes first,
+// joined with " / " (TMDB's aggregate_credits lists them separately).
+func aggregateCast(cast []tmdb.AggregateCast) []tmdb.Credit {
+	out := make([]tmdb.Credit, 0, len(cast))
+	for _, c := range cast {
+		roles := slices.Clone(c.Roles)
+		slices.SortStableFunc(roles, func(a, b tmdb.AggregateRole) int { return b.EpisodeCount - a.EpisodeCount })
+		var chars []string
+		for _, r := range roles {
+			if ch := strings.TrimSpace(r.Character); ch != "" && !slices.Contains(chars, ch) {
+				chars = append(chars, ch)
+			}
+		}
+		out = append(out, tmdb.Credit{ID: c.ID, Name: c.Name, Character: strings.Join(chars, " / "), Order: c.Order, ProfilePath: c.ProfilePath})
+	}
+	slices.SortStableFunc(out, func(a, b tmdb.Credit) int { return a.Order - b.Order })
+	return out
 }
 
 var writerJobs = map[string]bool{"Screenplay": true, "Writer": true, "Story": true, "Novel": true, "Teleplay": true, "Author": true}

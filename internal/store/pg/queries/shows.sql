@@ -49,20 +49,23 @@ LIMIT @lim OFFSET @start_idx;
 -- name: SimilarItemIDs :many
 -- Every other item of the same kind, most similar first (TASKS P1.21;
 -- Jellyfin's /Items/{id}/Similar also lists items that share nothing).
--- Scored 3 points per shared genre, 2 per studio, 1 per person, ties broken
--- by the closer production year, then the sort name. The handler only asks
--- for Movie and Series; other kinds have no similar items.
+-- Ranked by shared genres, then shared people plus studios, then
+-- community rating, then sort name. The handler only asks for Movie and
+-- Series (an episode or season asks for its series).
 SELECT i.id
 FROM items i
 JOIN libraries l ON l.id = i.library_id
+CROSS JOIN LATERAL (
+    SELECT (SELECT count(*) FROM item_genres a JOIN item_genres b ON b.genre_id = a.genre_id
+            WHERE a.item_id = @item_id AND b.item_id = i.id) AS genres,
+           (SELECT count(*) FROM item_studios a JOIN item_studios b ON b.studio_id = a.studio_id
+            WHERE a.item_id = @item_id AND b.item_id = i.id)
+         + (SELECT count(DISTINCT b.person_id) FROM item_people a JOIN item_people b ON b.person_id = a.person_id
+            WHERE a.item_id = @item_id AND b.item_id = i.id) AS others
+) shared
 WHERE l.enabled AND i.missing_since IS NULL
   AND i.type = @typ AND i.id <> @item_id
-ORDER BY (3 * (SELECT count(*) FROM item_genres a JOIN item_genres b ON b.genre_id = a.genre_id
-               WHERE a.item_id = @item_id AND b.item_id = i.id)
-        + 2 * (SELECT count(*) FROM item_studios a JOIN item_studios b ON b.studio_id = a.studio_id
-               WHERE a.item_id = @item_id AND b.item_id = i.id)
-        + (SELECT count(*) FROM item_people a JOIN item_people b ON b.person_id = a.person_id
-           WHERE a.item_id = @item_id AND b.item_id = i.id)) DESC,
-         abs(coalesce(i.production_year, 0) - coalesce((SELECT s.production_year FROM items s WHERE s.id = @item_id), 0)),
-         coalesce(i.forced_sort_name, i.sort_name)
+ORDER BY shared.genres DESC, shared.others DESC,
+         i.community_rating DESC NULLS LAST,
+         coalesce(i.forced_sort_name, i.sort_name), i.id
 LIMIT @lim;

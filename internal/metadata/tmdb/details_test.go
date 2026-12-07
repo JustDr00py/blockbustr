@@ -75,7 +75,7 @@ func TestShowAndSeason(t *testing.T) {
 	c := fake(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/tv/235493":
-			if r.URL.Query().Get("append_to_response") != "credits,images,external_ids,content_ratings" {
+			if r.URL.Query().Get("append_to_response") != "aggregate_credits,images,external_ids,content_ratings" {
 				t.Errorf("show query %v", r.URL.Query())
 			}
 			_, _ = w.Write([]byte(`{"id":235493,"name":"MF Ghost","first_air_date":"2023-10-02","status":"Returning Series",
